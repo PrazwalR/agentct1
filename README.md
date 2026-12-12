@@ -88,7 +88,8 @@ tested on its own, but the hot path is still served by the TS implementations. W
 
 EVM (Base) + **Solana** are both supported as guarded x402 chains; the audit store is
 SQLite or **Postgres**. The Python bindings bridge to the TS engine via `agentctl eval`
-(one decision engine, no duplicated logic).
+(one decision engine, no duplicated logic) and share its audit log, so rolling limits hold
+across Python calls and alongside TypeScript processes of the same agent.
 
 ## Install & build
 
@@ -215,6 +216,13 @@ forge script script/Deploy.s.sol --root contracts --rpc-url base_sepolia --broad
 9. **The anchor commits a subset of each entry.** The Merkle leaf covers the request,
    verdict and checks, but not `resourceUrl` or the settlement `txHash` — so those fields
    are logged but not yet tamper-evident.
+10. **An unknown payment outcome counts as spent.** If a facilitator or resource server
+    receives a signed payment and does not confirm it, the money may have moved, so the
+    amount uses up the budget and is logged as `unconfirmed`. An unreliable counterparty can
+    therefore exhaust a cap without being paid. Budget
+    is reserved in the audit store, so processes sharing a SQLite file or Postgres database
+    share one cap; a custom `AuditStore` without `reserve` enforces caps per process only.
+    A payment abandoned by a crash also counts, and `agentctl audit` lists it as `OPEN`.
 
 ## Trust model of the audit anchor
 

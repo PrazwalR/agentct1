@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { isAddress, type Hex } from "viem";
 import { wrapFetchWithPayment, x402Client } from "@x402/fetch";
 import type { PaymentRequired, PaymentRequirements } from "@x402/fetch";
@@ -16,9 +17,9 @@ import type {
   Verdict,
 } from "./types.js";
 import { DEFAULT_TESTNET_FACILITATOR, getChain } from "./constants.js";
-import { assertAuthorizationMatches } from "./x402/inspect.js";
+import { assertAuthorizationMatches, authorizationNonce } from "./x402/inspect.js";
 import { makePublicClient as makePublicClientFor } from "./adapters/base.js";
-import { PolicyEvaluator } from "./policy/evaluator.js";
+import { PolicyEvaluator, type Reservation, type ReserveResult } from "./policy/evaluator.js";
 import { compilePolicy } from "./policy/compiler.js";
 import { BehavioralScorer, type BehavioralOptions } from "./behavioral/isolation.js";
 import { IntentReconciler } from "./intent/reconcile.js";
@@ -28,6 +29,7 @@ import type { AuditStore } from "./audit/store.js";
 import {
   type GuardedFetchOptions,
   type IntentStore,
+  type PendingPayment,
   headerValue,
   intentStore,
   requirementsToPaymentRequest,
@@ -79,7 +81,8 @@ export interface GuardConfig {
    * Rebuild policy windows, counterparty memory, behavioral baselines, and breaker
    * state from the audit log at construction (default true). Without it every
    * restart resets the agent to a cold start and a rolling cap like "max $20/day"
-   * is not actually enforced. Set false for a throwaway or pure dry-run guard.
+   * is not actually enforced. Set false for a throwaway or pure dry-run guard; such a
+   * guard also ignores what other processes sharing the audit store have spent.
    */
   hydrate?: boolean;
   /**
@@ -111,6 +114,27 @@ export interface ExecuteResult {
   reason?: string;
 }
 
+/**
+ * The facilitator was handed a signed payment but never gave a definite answer, so
+ * the money may have moved. The spend is counted and the attempt is audited. Do not
+ * blindly retry: a retry signs a new authorization and can pay twice. Check
+ * `settlement.nonce` on chain first.
+ */
+export class SettlementUnconfirmedError extends Error {
+  constructor(
+    readonly decision: PolicyDecision,
+    readonly settlement: Settlement,
+    cause: unknown,
+  ) {
+    super(
+      `payment outcome unknown, it may have settled — do not retry blindly: ` +
+        `${cause instanceof Error ? cause.message : String(cause)}`,
+      { cause },
+    );
+    this.name = "SettlementUnconfirmedError";
+  }
+}
+
 interface Spine {
   guardedClient: x402Client;
   plainClient: x402Client;
@@ -134,6 +158,10 @@ export class AgentGuard {
   private readonly solana?: GuardConfig["solana"];
   private readonly breaker?: CircuitBreaker;
   private spine?: Spine;
+  /** Budget is held in the audit store, visible to every process of this agent. */
+  private readonly shareBudget: boolean;
+  /** Entries already folded into the evaluator. */
+  private readonly absorbed = new Set<string>();
 
   private constructor(policy: Policy, config: GuardConfig) {
     this.agentId = policy.agentId;
@@ -142,6 +170,7 @@ export class AgentGuard {
     this.behavioral = new BehavioralScorer(policy.agentId, config.behavioral);
     this.intent = new IntentReconciler(resolveGuardLLMConfig(config));
     this.audit = new AuditLogger(config.auditStore ?? "sqlite", config.anchor);
+    this.shareBudget = config.hydrate !== false && this.audit.sharesReservations;
     this.facilitatorUrl = config.facilitatorUrl ?? DEFAULT_TESTNET_FACILITATOR;
     this.facilitatorFallbackUrls = config.facilitatorFallbackUrls;
     this.rpcUrl = config.rpcUrl;
@@ -194,26 +223,14 @@ export class AgentGuard {
    */
   async hydrate(lookbackMs = DEFAULT_HYDRATE_LOOKBACK_MS): Promise<HydrationReport | undefined> {
     try {
+      // Reservations first: one resolved between the two reads then shows up in both
+      // (and is counted once), rather than in neither.
+      const held = await this.audit.reservations(this.agentId);
       const entries = await this.audit.listSince(this.agentId, Date.now() - lookbackMs);
+      const { intact, tampered, settled } = this.absorb(entries);
+      this.evaluator.setExternal(held);
       if (entries.length === 0) return { entries: 0, settled: 0, tampered: 0, tamperedIds: [] };
 
-      // Never take a stored row at face value. The spend window is rebuilt from rows
-      // that claim `settlement.success`, so an attacker with database write access and
-      // no keys could flip today's settlements to false and have the daily budget
-      // reset on the next restart — freeing the agent to spend the cap twice.
-      const intact: AuditEntry[] = [];
-      const tampered: AuditEntry[] = [];
-      for (const e of entries) {
-        (recomputeEntryHash(e) === e.entryHash ? intact : tampered).push(e);
-      }
-
-      const settled = intact.filter((e) => e.settlement?.success);
-
-      // Spend windows also count tampered rows, whatever they now claim. We cannot
-      // recover what such a row really said, so the only safe direction is to assume
-      // the money moved: a wrong cap that is too tight costs a declined payment, a
-      // wrong cap that is too loose costs funds.
-      this.evaluator.hydrate([...settled, ...tampered]);
       // Baselines and payee bindings get intact rows only — an edited row must not be
       // allowed to shape what "normal" looks like, or to bind a payee to a resource.
       await this.behavioral.hydrate(settled);
@@ -247,6 +264,34 @@ export class AgentGuard {
       );
       return undefined;
     }
+  }
+
+  /**
+   * Fold recorded entries into the spend windows, once each.
+   *
+   * Never take a stored row at face value. The spend window is rebuilt from rows
+   * that claim `settlement.success`, so an attacker with database write access and
+   * no keys could flip today's settlements to false and have the daily budget
+   * reset on the next restart — freeing the agent to spend the cap twice.
+   */
+  private absorb(entries: AuditEntry[]) {
+    const intact: AuditEntry[] = [];
+    const tampered: AuditEntry[] = [];
+    for (const e of entries) {
+      if (this.absorbed.has(e.id)) continue;
+      this.absorbed.add(e.id);
+      (recomputeEntryHash(e) === e.entryHash ? intact : tampered).push(e);
+    }
+    const settled = intact.filter((e) => e.settlement?.success);
+    // Spend windows also count tampered rows, whatever they now claim. We cannot
+    // recover what such a row really said, so the only safe direction is to assume
+    // the money moved: a wrong cap that is too tight costs a declined payment, a
+    // wrong cap that is too loose costs funds.
+    // Unconfirmed settlements count for the same reason. Neither kind makes its
+    // recipient a known counterparty.
+    const unconfirmed = intact.filter((e) => e.settlement?.unconfirmed);
+    this.evaluator.hydrate(settled, [...unconfirmed, ...tampered]);
+    return { intact, tampered, settled };
   }
 
   /** What the last hydrate() found, including evidence the log was edited. */
@@ -335,7 +380,7 @@ export class AgentGuard {
       // a negative amount is below every spend cap and would aggregate to "allow",
       // and a malformed address matches no allowlist entry but is otherwise waved
       // through by a policy that has no allowlist. Fail closed, auditable.
-      const invalid = validateRequest(req);
+      const invalid = validateRequest(req, this.agentId);
       if (invalid) {
         const decision: PolicyDecision = {
           verdict: "block",
@@ -375,12 +420,15 @@ export class AgentGuard {
   /**
    * Evaluate, and if allowed, settle the payment programmatically via the x402
    * facilitator (no HTTP 402 required). Records to the audit log regardless.
+   *
+   * Throws {@link SettlementUnconfirmedError} if the facilitator call fails without
+   * a definite answer.
    */
   async execute(req: PaymentRequest): Promise<ExecuteResult> {
     return withSpan("agentctl.execute", paymentAttrs(req), async (span) => {
-      const { decision, allowed } = await this.runGuard(req);
+      const { decision, reservation } = await this.runGuard(req);
       span.setAttributes(decisionAttrs(decision));
-      if (!allowed) {
+      if (!reservation) {
         await this.audit.record(req, decision);
         span.setAttribute("agentctl.executed", false);
         return {
@@ -391,31 +439,71 @@ export class AgentGuard {
         };
       }
 
-      const { plainClient, facilitator } = await this.ensureSpine();
-      const paymentRequired = this.toPaymentRequired(req);
-      const requirements = paymentRequired.accepts[0];
-      if (!requirements) throw new Error("internal: no payment requirements built");
+      let settle: () => ReturnType<Spine["facilitator"]["settle"]>;
+      let nonce: Hex | undefined;
+      try {
+        const { plainClient, facilitator } = await this.ensureSpine();
+        const paymentRequired = this.toPaymentRequired(req);
+        const requirements = paymentRequired.accepts[0];
+        if (!requirements) throw new Error("internal: no payment requirements built");
 
-      const payload = await plainClient.createPaymentPayload(paymentRequired);
-      // Never hand the facilitator an authorization that differs from what was approved.
-      assertAuthorizationMatches(payload.payload, req);
-      const settleResp = await facilitator.settle(payload, requirements);
+        const payload = await plainClient.createPaymentPayload(paymentRequired);
+        // Never hand the facilitator an authorization that differs from what was approved.
+        assertAuthorizationMatches(payload.payload, req);
+        nonce = authorizationNonce(payload.payload);
+        settle = () => facilitator.settle(payload, requirements);
+      } catch (err) {
+        // Nothing left this process, so the budget is safe to give back.
+        await this.finalize({ req, decision, reservation });
+        throw err;
+      }
+
+      let settleResp: Awaited<ReturnType<typeof settle>>;
+      try {
+        settleResp = await settle();
+      } catch (err) {
+        const settlement = this.unconfirmedSettlement(nonce);
+        await this.finalize({ req, decision, reservation }, settlement);
+        throw new SettlementUnconfirmedError(decision, settlement, err);
+      }
       const settlement: Settlement = {
         txHash: settleResp.success ? (settleResp.transaction as Hex) : undefined,
         success: settleResp.success,
         facilitator: this.facilitatorUrl,
       };
-
-      if (settlement.success) {
-        await this.behavioral.observe(req);
-        this.evaluator.observe(req);
-        this.resources.bind(req.resourceUrl, req.recipient);
-      }
-      await this.audit.record(req, decision, settlement);
+      await this.finalize({ req, decision, reservation }, settlement);
       span.setAttribute("agentctl.executed", settlement.success);
       if (settlement.txHash) span.setAttribute("agentctl.tx_hash", settlement.txHash);
       return { executed: settlement.success, decision, settlement, reason: settleResp.errorReason };
     });
+  }
+
+  /**
+   * Decide on a payment that something else will send (the Python bindings, a custom
+   * settlement flow) and hold budget for it. If an `id` comes back the payment may
+   * proceed, and its outcome must then be reported with
+   * `auditLog.resolveReservation(id, settlement)`. Until it is, it counts as spent.
+   *
+   * `approval` is a person's answer to an earlier "escalate". Without one, an
+   * escalation is returned unrecorded so the caller can go and ask.
+   */
+  async reservePayment(
+    req: PaymentRequest,
+    approval?: boolean,
+  ): Promise<{ decision: PolicyDecision; id?: string }> {
+    if (!this.shareBudget) {
+      throw new Error("reservePayment needs an audit store with reservations, and hydrate on");
+    }
+    let undecided = false;
+    const { decision, reservation } = await this.runGuard(req, async () => {
+      undecided = approval === undefined;
+      return approval === true;
+    });
+    if (reservation && approval !== false) return { decision, id: reservation.id };
+    // Refused, or a person said no to something that has since become allowable.
+    if (reservation) await this.finalize({ req, decision, reservation });
+    else if (!undecided) await this.audit.record(req, decision);
+    return { decision };
   }
 
   /**
@@ -442,18 +530,23 @@ export class AgentGuard {
           return await wrapped(input, init);
         } catch (err) {
           // A guard abort surfaces as a throw from wrapFetchWithPayment.
-          const last = store.pending.at(-1);
-          if (last && last.decision.verdict !== "allow") {
+          if (store.refused) {
             return new Response(
               JSON.stringify({
                 error: "Payment blocked by agentctl",
-                reason: last.decision.reason,
-                decision: last.decision,
+                reason: store.refused.reason,
+                decision: store.refused,
               }),
               { status: 403, headers: { "content-type": "application/json" } },
             );
           }
           throw err;
+        } finally {
+          // Approved payments the response hook never saw: signing failed, or the
+          // connection dropped after the server may have received the signature.
+          for (const p of store.pending.splice(0)) {
+            await this.finalize(p, p.signed ? this.unconfirmedSettlement(p.nonce) : undefined);
+          }
         }
       });
     }) as typeof fetch;
@@ -461,21 +554,92 @@ export class AgentGuard {
 
   // ─── internals ─────────────────────────────────────────────────────────────
 
+  /** Decide on a real payment. A returned reservation means it may proceed. */
   private async runGuard(
     req: PaymentRequest,
-  ): Promise<{ decision: PolicyDecision; allowed: boolean }> {
+    onEscalation = this.onEscalation,
+  ): Promise<{ decision: PolicyDecision; reservation?: Reservation }> {
     const decision = await this.evaluate(req);
+    // An allowed payment reserves before the breaker hears about it, so that losing
+    // the race for the last of the budget is recorded as the block it is.
+    const outcome = decision.verdict === "allow" ? await this.reserve(req, decision) : { decision };
     // Feed real payment attempts to the breaker (dry-run evaluate() does not record).
-    if (this.breaker) {
-      const anomaly = decision.checks.some((c) => !c.passed && c.id.startsWith("behavioral-"));
-      this.breaker.record(decision.verdict, anomaly);
+    const anomaly = decision.checks.some((c) => !c.passed && c.id.startsWith("behavioral-"));
+    this.breaker?.record(outcome.decision.verdict, anomaly);
+    if (decision.verdict !== "escalate") return outcome;
+
+    const approved = onEscalation ? await onEscalation(req, decision) : false;
+    if (!approved) return { decision };
+    // Approval can take minutes; the budget may be gone. A person can approve an
+    // escalation, not a payment over the hard cap.
+    const late = await this.reserve(req, decision);
+    if (!late.reservation) this.breaker?.record("block", false);
+    return late;
+  }
+
+  /**
+   * Hold budget for an approved payment, or turn the decision into a block. Throws if
+   * the store cannot be reached: without it the budget is unknown, so nothing is paid.
+   */
+  private async reserve(
+    req: PaymentRequest,
+    decision: PolicyDecision,
+  ): Promise<{ decision: PolicyDecision; reservation?: Reservation }> {
+    const id = randomUUID();
+    let res: ReserveResult | undefined;
+    if (this.shareBudget) {
+      const timestamp = Date.now();
+      try {
+        await this.audit.reserve(
+          { id, timestamp, agentId: this.agentId, request: req, decision },
+          timestamp - this.evaluator.horizonMs,
+          (state) => {
+            this.absorb(state.entries);
+            this.evaluator.setExternal(state.reservations);
+            res = this.evaluator.reserve(req, id);
+            return res.ok;
+          },
+        );
+      } catch (err) {
+        if (res?.ok) res.reservation.release();
+        throw err;
+      }
     }
-    if (decision.verdict === "block") return { decision, allowed: false };
-    if (decision.verdict === "escalate") {
-      const ok = this.onEscalation ? await this.onEscalation(req, decision) : false;
-      return { decision, allowed: ok };
+    res ??= this.evaluator.reserve(req, id);
+    if (res.ok) return { decision, reservation: res.reservation };
+    const ids = new Set(res.failed.map((c) => c.id));
+    const checks = [...decision.checks.filter((c) => !ids.has(c.id)), ...res.failed];
+    return {
+      decision: {
+        ...decision,
+        verdict: "block",
+        checks,
+        reason: buildReason("block", checks, decision.riskScore),
+      },
+    };
+  }
+
+  /**
+   * Resolve an approved payment's budget and write its audit entry. Every approved
+   * payment must end here exactly once. State moves before the write, so a failing
+   * audit store cannot also lose the spend.
+   */
+  private async finalize(p: PendingPayment, settlement?: Settlement): Promise<void> {
+    if (settlement?.success) {
+      p.reservation?.commit();
+      await this.behavioral.observe(p.req);
+      this.resources.bind(p.req.resourceUrl, p.req.recipient);
+    } else if (settlement?.unconfirmed) {
+      p.reservation?.hold();
+    } else {
+      p.reservation?.release();
     }
-    return { decision, allowed: true };
+    await this.audit.record(p.req, p.decision, settlement, p.reservation?.id);
+  }
+
+  /** The nonce lets an operator look the authorization up on chain. */
+  private unconfirmedSettlement(nonce?: Hex): Settlement {
+    return { success: false, unconfirmed: true, nonce, facilitator: this.facilitatorUrl };
   }
 
   private async ensureSpine(): Promise<Spine> {
@@ -494,16 +658,16 @@ export class AgentGuard {
       .onBeforePaymentCreation(async (ctx) => {
         const store = intentStore.getStore();
         const req = requirementsToPaymentRequest(ctx.selectedRequirements, this.agentId, store);
-        const { decision, allowed } = await this.runGuard(req);
-        if (!allowed) {
+        const { decision, reservation } = await this.runGuard(req);
+        if (!reservation) {
           // Record HERE, not in onPaymentResponse: aborting makes the x402 client
           // throw, so the response hook never fires and a blocked payment — the
           // exact event the audit trail exists to capture — would go unrecorded.
+          if (store) store.refused = decision;
           await this.audit.record(req, decision);
-          store?.pending.push({ req, decision, recorded: true });
           return { abort: true, reason: decision.reason };
         }
-        store?.pending.push({ req, decision });
+        store?.pending.push({ req, decision, reservation });
         return;
       })
       .onAfterPaymentCreation(async (ctx) => {
@@ -511,31 +675,26 @@ export class AgentGuard {
         // cannot return an abort, but it runs inside the client's try block — throwing
         // surfaces as a payment-creation failure, which is the correct fail-closed stop.
         const pending = intentStore.getStore()?.pending.at(-1);
-        if (pending) assertAuthorizationMatches(ctx.paymentPayload.payload, pending.req);
+        if (pending) {
+          assertAuthorizationMatches(ctx.paymentPayload.payload, pending.req);
+          pending.signed = true;
+          pending.nonce = authorizationNonce(ctx.paymentPayload.payload);
+        }
       })
       .onPaymentResponse(async (ctx) => {
-        const store = intentStore.getStore();
-        const pending = store?.pending.pop();
+        const pending = intentStore.getStore()?.pending.pop();
         if (!pending) return;
-        const settlement: Settlement | undefined = ctx.settleResponse
+        // Only a success is taken at its word. The resource server holds a signature
+        // it can still redeem, so "it failed" (or silence) from that server must not
+        // free up budget: a dishonest one could collect many payments past the cap.
+        const settlement: Settlement = ctx.settleResponse?.success
           ? {
-              txHash: ctx.settleResponse.success
-                ? (ctx.settleResponse.transaction as Hex)
-                : undefined,
-              success: ctx.settleResponse.success,
+              txHash: ctx.settleResponse.transaction as Hex,
+              success: true,
               facilitator: this.facilitatorUrl,
             }
-          : undefined;
-        if (settlement?.success) {
-          await this.behavioral.observe(pending.req);
-          this.evaluator.observe(pending.req);
-          this.resources.bind(pending.req.resourceUrl, pending.req.recipient);
-        }
-        // Defensive: an aborted payment is already recorded by the before-hook.
-        if (!pending.recorded) {
-          await this.audit.record(pending.req, pending.decision, settlement);
-        }
-        return;
+          : this.unconfirmedSettlement(pending.nonce);
+        await this.finalize(pending, settlement);
       });
 
     const plainClient = new x402Client().register(network, new ExactEvmScheme(signer));
@@ -583,13 +742,18 @@ function addressProblem(value: string): string | null {
 }
 
 /** Boundary validation: returns a failing check, or null when the request is well-formed. */
-function validateRequest(req: PaymentRequest): PolicyCheck | null {
+function validateRequest(req: PaymentRequest, agentId: string): PolicyCheck | null {
   const bad = (id: string, message: string): PolicyCheck => ({
     id,
     passed: false,
     severity: "critical",
     message,
   });
+  // Budgets and history are kept per agent; a payment logged under another id would
+  // never count against this one.
+  if (req.agentId !== agentId) {
+    return bad("agent-mismatch", `request is for agent ${req.agentId}, this guard is ${agentId}`);
+  }
   if (req.amount <= 0n) {
     return bad("invalid-amount", `payment amount must be positive (got ${req.amount})`);
   }
@@ -701,7 +865,7 @@ export type {
 export { AuditLogger, hashEntry, recomputeEntryHash } from "./audit/logger.js";
 export type { AnchorConfig, FlushResult, EntryProof, ReconcileResult } from "./audit/logger.js";
 export { SqliteAuditStore } from "./audit/store.js";
-export type { AuditStore, StoredEntry } from "./audit/store.js";
+export type { AuditStore, PaymentReservation, SpendState, StoredEntry } from "./audit/store.js";
 export { PostgresAuditStore } from "./audit/postgres-store.js";
 export { MerkleAuditBatch, entryToLeaf, LEAF_TYPES } from "./audit/merkle.js";
 export type { LeafContext, LeafTuple } from "./audit/merkle.js";

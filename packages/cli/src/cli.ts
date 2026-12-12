@@ -1,6 +1,6 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { Command } from "commander";
-import { type Address, formatUnits, parseUnits } from "viem";
+import { type Address, type Hex, formatUnits, parseUnits } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { serveControlPlane } from "@agentctl/server";
 import {
@@ -12,6 +12,7 @@ import {
   type PaymentRequest,
   type Policy,
   type PolicyDecision,
+  type Settlement,
   ViemAdapter,
   compilePolicy,
   compilePolicyObject,
@@ -125,6 +126,12 @@ program
   .action(async (opts) => {
     const log = new AuditLogger(opts.db);
     const entries = await log.list({ agentId: opts.agent });
+    for (const r of await log.reservations(opts.agent)) {
+      console.log(
+        `${new Date(r.timestamp).toISOString()}  OPEN     ${formatUnits(r.request.amount, 6)} USDC → ` +
+          `${r.request.recipient.slice(0, 10)}…  approved, outcome not reported (counts as spent)  [${r.id}]`,
+      );
+    }
     if (entries.length === 0) {
       console.log("no audit entries");
       await log.close();
@@ -137,7 +144,9 @@ program
           ? `tx ${e.settlement.txHash.slice(0, 12)}…`
           : e.settlement.success
             ? "settled"
-            : "settle-failed";
+            : e.settlement.unconfirmed
+              ? "UNCONFIRMED (may have settled)"
+              : "settle-failed";
       console.log(
         `${new Date(e.timestamp).toISOString()}  ${e.decision.verdict.toUpperCase().padEnd(8)} ` +
           `${formatUnits(e.request.amount, 6)} USDC → ${e.request.recipient.slice(0, 10)}…  ${settle}  [${e.id.slice(0, 8)}]`,
@@ -350,9 +359,18 @@ program
 // ─── eval (machine bridge: JSON in → JSON out) ───────────────────────────────
 program
   .command("eval")
-  .description("Evaluate a JSON {policy, request} from stdin; write the decision as JSON")
+  .description(
+    "JSON bridge on stdin: {policy, request} decides; op 'reserve' also holds budget; " +
+      "op 'report' {db, id, outcome, txHash?} records what happened to a reserved payment",
+  )
   .action(async () => {
-    const { policy: policyInput, request } = JSON.parse(await readStdin());
+    const input = JSON.parse(await readStdin());
+    const op: string = input.op ?? "evaluate";
+    if (op === "report") return reportOutcome(input);
+    if (op !== "evaluate" && op !== "reserve") throw new Error(`unknown op "${op}"`);
+
+    const { policy: policyInput, request } = input;
+    if (op === "reserve" && !request.db) throw new Error("reserve needs request.db");
     const agentId: string = request.agentId ?? "bridge-agent";
     const policy = compilePolicyObject(policyInput, agentId, undefined, request.chain);
     // request.llm may be `true` (env auto-detect — Anthropic or Ollama, whichever is
@@ -381,9 +399,13 @@ program
       agentId,
       resourceUrl: request.resourceUrl,
     };
-    const decision = await guard.evaluate(req);
+    const { decision, id } =
+      op === "reserve"
+        ? await guard.reservePayment(req, input.approved)
+        : { decision: await guard.evaluate(req), id: undefined };
     process.stdout.write(
       `${JSON.stringify({
+        reservationId: id,
         verdict: decision.verdict,
         riskScore: decision.riskScore,
         reason: decision.reason,
@@ -397,6 +419,31 @@ program.parseAsync().catch((err) => {
   console.error(`error: ${err instanceof Error ? err.message : String(err)}`);
   process.exitCode = 1;
 });
+
+/** Second half of the bridge: the caller sent (or did not send) a reserved payment. */
+async function reportOutcome(input: {
+  db?: string;
+  id?: string;
+  outcome?: string;
+  txHash?: Hex | null;
+}): Promise<void> {
+  if (!input.db || !input.id) throw new Error("report needs db and id");
+  const settlements: Record<string, Settlement | undefined> = {
+    settled: { success: true, txHash: input.txHash ?? undefined },
+    failed: { success: false },
+    unknown: { success: false, unconfirmed: true },
+  };
+  if (!input.outcome || !(input.outcome in settlements)) {
+    throw new Error(`outcome must be settled, failed or unknown (got ${input.outcome})`);
+  }
+  const log = new AuditLogger(input.db);
+  try {
+    await log.resolveReservation(input.id, settlements[input.outcome]);
+  } finally {
+    await log.close();
+  }
+  process.stdout.write(`${JSON.stringify({ ok: true })}\n`);
+}
 
 // ─── helpers ─────────────────────────────────────────────────────────────────
 function readStdin(): Promise<string> {

@@ -64,7 +64,8 @@ export async function simulatePolicy(
     entries.push({ request: e.request, recordedVerdict, simulatedVerdict, changed });
 
     // Advance evaluator state with payments that actually happened.
-    if (e.settlement?.success || recordedVerdict === "allow") evaluator.observe(e.request);
+    if (e.settlement?.success || e.settlement?.unconfirmed || recordedVerdict === "allow")
+      evaluator.observe(e.request);
   }
 
   return {

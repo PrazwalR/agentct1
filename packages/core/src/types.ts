@@ -116,6 +116,12 @@ export interface Settlement {
   nonce?: Hex;
   facilitator?: string;
   success: boolean;
+  /**
+   * The signed authorization left our hands but nobody trustworthy confirmed the
+   * result, so the money may have moved. Counted against spend caps, never treated
+   * as a successful payment. Always paired with `success: false`.
+   */
+  unconfirmed?: true;
 }
 
 export interface AuditEntry {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { newDb } from "pg-mem";
+import { DataType, newDb } from "pg-mem";
 import { parseUnits, type Address } from "viem";
 import type { Pool } from "pg";
 import { PostgresAuditStore } from "../audit/postgres-store.js";
@@ -20,8 +20,18 @@ function mkReq(i: number): PaymentRequest {
   };
 }
 
+/** pg-mem has no advisory locks; stub them (it is single-connection anyway). */
 function inMemoryPool(): Pool {
   const db = newDb();
+  const stub = (name: string, arg: DataType) =>
+    db.public.registerFunction({
+      name,
+      args: [arg],
+      returns: DataType.integer,
+      implementation: () => 1,
+    });
+  stub("hashtext", DataType.text);
+  stub("pg_advisory_xact_lock", DataType.integer);
   const { Pool } = db.adapters.createPg();
   return new Pool() as unknown as Pool;
 }
