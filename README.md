@@ -224,6 +224,20 @@ forge script script/Deploy.s.sol --root contracts --rpc-url base_sepolia --broad
     share one cap; a custom `AuditStore` without `reserve` enforces caps per process only.
     A payment abandoned by a crash also counts, and `agentctl audit` lists it as `OPEN`.
 
+11. **Tamper detection is only as strong as what the attacker cannot reach.** Limits are rebuilt
+    from the audit log, so every write is linked to the one before it, and a row edited, deleted
+    or added outside agentctl blocks that agent's payments. Review it, then run
+    `agentctl audit --agent <id> --accept`. By default the links sit in the same database, so
+    someone who understands them can rebuild them, or wipe everything. Set
+    `AGENTCTL_INTEGRITY_DIR` to a directory that database users cannot reach: it holds a secret
+    key and the last known state, which exposes a rebuilt, wiped or rolled-back database too.
+    Someone who controls the agent's own machine can still defeat it.
+
+    Use one directory per audit log. Hosts sharing a log need the same `key` file, and each
+    host only detects rollbacks past the state it has seen itself. Upgrade every process that
+    writes to a log together, because rows from older versions look like tampering. If you turn
+    the directory on for an existing log, run `--accept` once.
+
 ## Trust model of the audit anchor
 
 Worth being precise about, since "tamper-evident" is doing a lot of work:
@@ -260,16 +274,17 @@ The policy compiler and intent check work with either:
 
 See [.env.example](.env.example). Variables the code actually reads:
 
-| Variable                                                                        | Read by                                                  |
-| ------------------------------------------------------------------------------- | -------------------------------------------------------- |
-| `ANTHROPIC_API_KEY`                                                             | policy compiler + intent reconciler (Anthropic provider) |
-| `OLLAMA_BASE_URL`, `OLLAMA_MODEL`                                               | policy compiler + intent reconciler (Ollama provider)    |
-| `CDP_API_KEY_ID`, `CDP_API_KEY_SECRET`, `CDP_WALLET_SECRET`, `CDP_ACCOUNT_NAME` | `CdpAdapter`                                             |
-| `CIRCLE_API_KEY`, `CIRCLE_ENTITY_SECRET`                                        | `CircleAdapter`                                          |
-| `PRIVY_APP_ID`, `PRIVY_APP_SECRET`                                              | `PrivyAdapter`                                           |
-| `AUDIT_DB_PATH`                                                                 | default SQLite audit store path                          |
-| `AUDIT_ANCHOR_ADDRESS`, `ANCHOR_COMMITTER_KEY`, `RPC_BASE_SEPOLIA`              | `agentctl audit --verify`                                |
-| `AGENTCTL_ENGINE_HOST`, `AGENTCTL_ENGINE_PORT`, `AGENTCTL_ENGINE_TOKEN`         | the Rust sidecar binary                                  |
+| Variable                                                                        | Read by                                                       |
+| ------------------------------------------------------------------------------- | ------------------------------------------------------------- |
+| `ANTHROPIC_API_KEY`                                                             | policy compiler + intent reconciler (Anthropic provider)      |
+| `OLLAMA_BASE_URL`, `OLLAMA_MODEL`                                               | policy compiler + intent reconciler (Ollama provider)         |
+| `CDP_API_KEY_ID`, `CDP_API_KEY_SECRET`, `CDP_WALLET_SECRET`, `CDP_ACCOUNT_NAME` | `CdpAdapter`                                                  |
+| `CIRCLE_API_KEY`, `CIRCLE_ENTITY_SECRET`                                        | `CircleAdapter`                                               |
+| `PRIVY_APP_ID`, `PRIVY_APP_SECRET`                                              | `PrivyAdapter`                                                |
+| `AUDIT_DB_PATH`                                                                 | default SQLite audit store path                               |
+| `AGENTCTL_INTEGRITY_DIR`                                                        | key and last known state of the audit log (see limitation 11) |
+| `AUDIT_ANCHOR_ADDRESS`, `ANCHOR_COMMITTER_KEY`, `RPC_BASE_SEPOLIA`              | `agentctl audit --verify`                                     |
+| `AGENTCTL_ENGINE_HOST`, `AGENTCTL_ENGINE_PORT`, `AGENTCTL_ENGINE_TOKEN`         | the Rust sidecar binary                                       |
 
 Everything else is passed in code: the facilitator URL via `facilitatorUrl`, the wallet key
 via `new ViemAdapter({ privateKey })`, the audit store via `auditStore`.
