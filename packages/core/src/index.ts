@@ -57,6 +57,13 @@ export interface GuardConfig {
    * string, or an AuditStore instance (for an embedded/in-memory store).
    */
   auditStore?: string | AuditStore;
+  /**
+   * Directory outside the audit database for a secret key and the last known state of
+   * the log (default $AGENTCTL_INTEGRITY_DIR, else none). Recommended: it catches an
+   * attacker who rewrites or rolls back the whole database, not just rows. Use one per
+   * audit log; every process and host using that log needs the same key file.
+   */
+  integrityDir?: string;
   /** On-chain Merkle anchor config. */
   anchor?: AnchorConfig;
   /** x402 facilitator URL (default: Base Sepolia testnet facilitator). */
@@ -160,6 +167,8 @@ export class AgentGuard {
   private spine?: Spine;
   /** Budget is held in the audit store, visible to every process of this agent. */
   private readonly shareBudget: boolean;
+  /** Set while the audit log is known to be altered. Nothing is paid until accepted. */
+  private integrityFault?: string;
   /** Entries already folded into the evaluator. */
   private readonly absorbed = new Set<string>();
 
@@ -169,7 +178,7 @@ export class AgentGuard {
     this.evaluator = new PolicyEvaluator(policy);
     this.behavioral = new BehavioralScorer(policy.agentId, config.behavioral);
     this.intent = new IntentReconciler(resolveGuardLLMConfig(config));
-    this.audit = new AuditLogger(config.auditStore ?? "sqlite", config.anchor);
+    this.audit = new AuditLogger(config.auditStore ?? "sqlite", config.anchor, config.integrityDir);
     this.shareBudget = config.hydrate !== false && this.audit.sharesReservations;
     this.facilitatorUrl = config.facilitatorUrl ?? DEFAULT_TESTNET_FACILITATOR;
     this.facilitatorFallbackUrls = config.facilitatorFallbackUrls;
@@ -226,7 +235,16 @@ export class AgentGuard {
       // Reservations first: one resolved between the two reads then shows up in both
       // (and is counted once), rather than in neither.
       const held = await this.audit.reservations(this.agentId);
-      const entries = await this.audit.listSince(this.agentId, Date.now() - lookbackMs);
+      const since = Date.now() - lookbackMs;
+      const entries = await this.audit.listSince(this.agentId, since);
+      this.integrityFault = await this.audit.verifyIntegrity(this.agentId, since);
+      if (this.integrityFault) {
+        console.warn(
+          `agentctl: the audit log for ${this.agentId} was altered (${this.integrityFault}). ` +
+            `Payments are blocked until it is reviewed and accepted: ` +
+            `agentctl audit --agent ${this.agentId} --accept`,
+        );
+      }
       const { intact, tampered, settled } = this.absorb(entries);
       this.evaluator.setExternal(held);
       if (entries.length === 0) return { entries: 0, settled: 0, tampered: 0, tamperedIds: [] };
@@ -371,6 +389,20 @@ export class AgentGuard {
           ],
           reason: "Blocked: circuit breaker open (agent frozen; reset required)",
         };
+        span.setAttributes(decisionAttrs(decision));
+        return decision;
+      }
+
+      // Limits are rebuilt from the log, so with an altered log they mean nothing.
+      if (this.integrityFault) {
+        // Re-check first: an operator may have accepted the log since.
+        this.integrityFault = await this.audit.verifyIntegrity(
+          this.agentId,
+          Date.now() - this.evaluator.horizonMs,
+        );
+      }
+      if (this.integrityFault) {
+        const decision = integrityBlock(this.integrityFault);
         span.setAttributes(decisionAttrs(decision));
         return decision;
       }
@@ -594,6 +626,8 @@ export class AgentGuard {
           { id, timestamp, agentId: this.agentId, request: req, decision },
           timestamp - this.evaluator.horizonMs,
           (state) => {
+            this.integrityFault = state.fault;
+            if (state.fault) return false;
             this.absorb(state.entries);
             this.evaluator.setExternal(state.reservations);
             res = this.evaluator.reserve(req, id);
@@ -605,6 +639,7 @@ export class AgentGuard {
         throw err;
       }
     }
+    if (this.integrityFault) return { decision: integrityBlock(this.integrityFault) };
     res ??= this.evaluator.reserve(req, id);
     if (res.ok) return { decision, reservation: res.reservation };
     const ids = new Set(res.failed.map((c) => c.id));
@@ -739,6 +774,22 @@ function addressProblem(value: string): string | null {
   if (!isAddress(value, { strict: false })) return "is not a valid address";
   if (!isAddress(value)) return "has an invalid EIP-55 checksum (corrupted or mistyped?)";
   return null;
+}
+
+function integrityBlock(fault: string): PolicyDecision {
+  return {
+    verdict: "block",
+    riskScore: 1,
+    checks: [
+      {
+        id: "audit-integrity",
+        passed: false,
+        severity: "critical",
+        message: `audit log was altered: ${fault}`,
+      },
+    ],
+    reason: `Blocked: audit log was altered (${fault}); an operator must review and accept it`,
+  };
 }
 
 /** Boundary validation: returns a failing check, or null when the request is well-formed. */

@@ -1,5 +1,6 @@
 import Database from "better-sqlite3";
 import type { Hex } from "viem";
+import { type ChainLink, IntegrityChain } from "./chain.js";
 import type { AuditEntry, PaymentRequest, PolicyDecision, Settlement } from "../types.js";
 
 /** A stored entry plus which committed batch it belongs to (null = not anchored). */
@@ -26,6 +27,8 @@ export interface PaymentReservation {
 export interface SpendState {
   entries: AuditEntry[];
   reservations: PaymentReservation[];
+  /** Set when the log was altered outside agentctl; nothing may be admitted then. */
+  fault?: string;
 }
 
 /**
@@ -47,6 +50,13 @@ export interface AuditStore {
   ): Promise<boolean>;
   /** Unresolved reservations, oldest first. Implement together with `reserve`. */
   reservations?(agentId?: string): Promise<PaymentReservation[]>;
+  /**
+   * What is wrong with the agent's log since `sinceMs`, or undefined if it is intact.
+   * Optional: without it, edits to the log are only caught by `entry_hash`.
+   */
+  verifyIntegrity?(agentId: string, sinceMs: number): Promise<string | undefined>;
+  /** Take the agent's log as it now stands as the truth, after a person reviewed it. */
+  acceptHistory?(agentId: string): Promise<void>;
   list(agentId?: string): Promise<AuditEntry[]>;
   /**
    * Entries for an agent at or after `sinceMs`, oldest first. Used to rehydrate
@@ -100,6 +110,29 @@ export function rowToEntry(row: AuditRow): AuditEntry {
   };
 }
 
+/** The stored form of an entry, which is also what its integrity link commits to. */
+export function entryToRow(e: AuditEntry) {
+  return {
+    id: e.id,
+    timestamp: e.timestamp,
+    agent_id: e.agentId,
+    request_json: serializeRequest(e.request),
+    decision_json: JSON.stringify(e.decision),
+    settlement_json: e.settlement ? JSON.stringify(e.settlement) : null,
+    entry_hash: e.entryHash,
+  };
+}
+
+export function reservationToRow(r: PaymentReservation): ReservationRow {
+  return {
+    id: r.id,
+    timestamp: r.timestamp,
+    agent_id: r.agentId,
+    request_json: serializeRequest(r.request),
+    decision_json: JSON.stringify(r.decision),
+  };
+}
+
 export type ReservationRow = Pick<
   AuditRow,
   "id" | "timestamp" | "agent_id" | "request_json" | "decision_json"
@@ -143,12 +176,31 @@ CREATE TABLE IF NOT EXISTS payment_reservations (
   request_json  TEXT NOT NULL,
   decision_json TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS audit_chain (
+  agent_id      TEXT NOT NULL,
+  seq           INTEGER NOT NULL,
+  kind          TEXT NOT NULL,
+  ref_id        TEXT NOT NULL,
+  timestamp     INTEGER NOT NULL,
+  row_hash      TEXT NOT NULL,
+  mac           TEXT NOT NULL,
+  PRIMARY KEY (agent_id, seq)
+);
 `;
 
 export class SqliteAuditStore implements AuditStore {
   private _db?: Database.Database;
 
-  constructor(private readonly path: string) {}
+  private readonly chain: IntegrityChain;
+
+  /** `integrityDir`: see {@link IntegrityChain}. One directory per audit log. */
+  constructor(
+    private readonly path: string,
+    integrityDir = process.env.AGENTCTL_INTEGRITY_DIR || undefined,
+  ) {
+    // An in-memory log starts empty every time; remembering it would be a false alarm.
+    this.chain = new IntegrityChain(path === ":memory:" ? undefined : integrityDir);
+  }
 
   private db(): Database.Database {
     if (!this._db) {
@@ -168,22 +220,23 @@ export class SqliteAuditStore implements AuditStore {
 
   async insert(entry: AuditEntry): Promise<void> {
     const db = this.db();
-    db.transaction(() => {
-      db.prepare(
-        `INSERT INTO audit_entries
+    const link = db
+      .transaction(() => {
+        this.adoptOldLog(entry.agentId);
+        const row = entryToRow(entry);
+        db.prepare(
+          `INSERT INTO audit_entries
          (id, timestamp, agent_id, request_json, decision_json, settlement_json, entry_hash, batch_index)
-         VALUES (?, ?, ?, ?, ?, ?, ?, NULL)`,
-      ).run(
-        entry.id,
-        entry.timestamp,
-        entry.agentId,
-        serializeRequest(entry.request),
-        JSON.stringify(entry.decision),
-        entry.settlement ? JSON.stringify(entry.settlement) : null,
-        entry.entryHash,
-      );
-      db.prepare("DELETE FROM payment_reservations WHERE id = ?").run(entry.id);
-    }).immediate();
+         VALUES (@id, @timestamp, @agent_id, @request_json, @decision_json, @settlement_json, @entry_hash, NULL)`,
+        ).run(row);
+        db.prepare("DELETE FROM payment_reservations WHERE id = ?").run(entry.id);
+        const next = this.chain.next(entry.agentId, this.lastLink(entry.agentId), "entry", row);
+        this.append([next]);
+        return next;
+      })
+      .immediate();
+    this.chain.wrote(link);
+    this.remember(entry.agentId);
   }
 
   async reserve(
@@ -194,42 +247,130 @@ export class SqliteAuditStore implements AuditStore {
     const db = this.db();
     // IMMEDIATE takes the write lock before reading; a deferred transaction would let
     // two processes read the same budget and then both write.
-    return db
+    const link = db
       .transaction(() => {
+        const fault = this.checkLog(r.agentId, sinceMs);
         const state = {
-          entries: this.entriesSince(r.agentId, sinceMs),
-          reservations: this.reservationRows(r.agentId),
+          entries: this.entryRows(r.agentId, sinceMs).map(rowToEntry),
+          reservations: this.reservationRows(r.agentId).map(rowToReservation),
+          fault,
         };
-        if (!admit(state)) return false;
+        if (!admit(state)) return undefined;
+        const row = reservationToRow(r);
         db.prepare(
           `INSERT INTO payment_reservations (id, timestamp, agent_id, request_json, decision_json)
-           VALUES (?, ?, ?, ?, ?)`,
-        ).run(
-          r.id,
-          r.timestamp,
-          r.agentId,
-          serializeRequest(r.request),
-          JSON.stringify(r.decision),
-        );
-        return true;
+           VALUES (@id, @timestamp, @agent_id, @request_json, @decision_json)`,
+        ).run(row);
+        const next = this.chain.next(r.agentId, this.lastLink(r.agentId), "reserve", row);
+        this.append([next]);
+        return next;
+      })
+      .immediate();
+    if (!link) return false;
+    this.chain.wrote(link);
+    this.remember(r.agentId);
+    return true;
+  }
+
+  async verifyIntegrity(agentId: string, sinceMs: number): Promise<string | undefined> {
+    const fault = this.db()
+      .transaction(() => this.checkLog(agentId, sinceMs))
+      .immediate();
+    if (!fault) this.remember(agentId);
+    return fault;
+  }
+
+  async acceptHistory(agentId: string): Promise<void> {
+    this.db()
+      .transaction(() => this.adopt(agentId))
+      .immediate();
+    this.remember(agentId, true);
+  }
+
+  // ── integrity links; callers hold the write lock ──
+
+  private checkLog(agentId: string, sinceMs: number): string | undefined {
+    this.adoptOldLog(agentId);
+    const fresh = this.db()
+      .prepare("SELECT * FROM audit_chain WHERE agent_id = ? AND seq >= ? ORDER BY seq")
+      .all(agentId, this.chain.loadFrom(agentId)) as ChainLink[];
+    return this.chain.check(
+      agentId,
+      fresh,
+      this.entryRows(agentId, sinceMs),
+      this.reservationRows(agentId),
+      sinceMs,
+    );
+  }
+
+  /** A log written before links existed gets them once. One that lost them does not. */
+  private adoptOldLog(agentId: string): void {
+    if (!this.lastLink(agentId) && !this.chain.remembered(agentId)) {
+      if (this.chain.loadFrom(agentId) > 0) return;
+      const any = "SELECT 1 FROM audit_entries WHERE agent_id = ? LIMIT 1";
+      if (this.db().prepare(any).get(agentId)) this.adopt(agentId);
+    }
+  }
+
+  private adopt(agentId: string): void {
+    this.append(
+      this.chain.adopt(
+        agentId,
+        this.lastLink(agentId),
+        this.entryRows(agentId, 0),
+        this.reservationRows(agentId),
+      ),
+    );
+  }
+
+  private lastLink(agentId: string): ChainLink | undefined {
+    return this.db()
+      .prepare("SELECT * FROM audit_chain WHERE agent_id = ? ORDER BY seq DESC LIMIT 1")
+      .get(agentId) as ChainLink | undefined;
+  }
+
+  private append(links: ChainLink[]): void {
+    const stmt = this.db().prepare(
+      `INSERT INTO audit_chain (agent_id, seq, kind, ref_id, timestamp, row_hash, mac)
+       VALUES (@agent_id, @seq, @kind, @ref_id, @timestamp, @row_hash, @mac)`,
+    );
+    for (const l of links) stmt.run(l);
+  }
+
+  /**
+   * Note the newest link outside the database. After the commit, so it can never run
+   * ahead of the log; under the lock, so it can never go backwards. If the link noted
+   * before is gone, the log was altered: keep the note, it is the evidence.
+   */
+  private remember(agentId: string, accepted = false): void {
+    if (!this.chain.remembers) return;
+    this.db()
+      .transaction(() => {
+        const before = this.chain.remembered(agentId);
+        const still =
+          !before ||
+          this.db()
+            .prepare("SELECT 1 FROM audit_chain WHERE agent_id = ? AND seq = ? AND mac = ?")
+            .get(agentId, before.seq, before.mac);
+        const last = this.lastLink(agentId);
+        if (last && (accepted || still)) this.chain.remember(agentId, last);
       })
       .immediate();
   }
 
   async reservations(agentId?: string): Promise<PaymentReservation[]> {
-    return this.reservationRows(agentId);
+    return this.reservationRows(agentId).map(rowToReservation);
   }
 
-  private reservationRows(agentId?: string): PaymentReservation[] {
+  private reservationRows(agentId?: string): ReservationRow[] {
     const db = this.db();
-    const rows = (
+    return (
       agentId
         ? db
             .prepare("SELECT * FROM payment_reservations WHERE agent_id = ? ORDER BY rowid")
             .all(agentId)
         : db.prepare("SELECT * FROM payment_reservations ORDER BY rowid").all()
     ) as ReservationRow[];
-    return rows.map(rowToReservation);
   }
 
   async list(agentId?: string): Promise<AuditEntry[]> {
@@ -243,16 +384,15 @@ export class SqliteAuditStore implements AuditStore {
   }
 
   async listSince(agentId: string, sinceMs: number): Promise<AuditEntry[]> {
-    return this.entriesSince(agentId, sinceMs);
+    return this.entryRows(agentId, sinceMs).map(rowToEntry);
   }
 
-  private entriesSince(agentId: string, sinceMs: number): AuditEntry[] {
-    const rows = this.db()
+  private entryRows(agentId: string, sinceMs: number): AuditRow[] {
+    return this.db()
       .prepare(
         "SELECT * FROM audit_entries WHERE agent_id = ? AND timestamp >= ? ORDER BY timestamp, rowid",
       )
       .all(agentId, sinceMs) as AuditRow[];
-    return rows.map(rowToEntry);
   }
 
   async getById(id: string): Promise<StoredEntry | undefined> {

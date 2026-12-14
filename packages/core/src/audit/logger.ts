@@ -120,10 +120,10 @@ function verdictToNum(v: "allow" | "escalate" | "block"): number {
   return { allow: 0, escalate: 1, block: 2 }[v];
 }
 
-function makeStore(store: string): AuditStore {
-  if (store.startsWith("postgres")) return new PostgresAuditStore(store);
+function makeStore(store: string, integrityDir?: string): AuditStore {
+  if (store.startsWith("postgres")) return new PostgresAuditStore(store, integrityDir);
   const path = store === "sqlite" ? (process.env.AUDIT_DB_PATH ?? "./agentctl.sqlite") : store;
-  return new SqliteAuditStore(path);
+  return new SqliteAuditStore(path, integrityDir);
 }
 
 /**
@@ -137,8 +137,13 @@ export class AuditLogger {
   /** A flush can block for minutes awaiting finality; never let two overlap. */
   private anchoring = false;
 
-  constructor(store: string | AuditStore = "sqlite", anchor?: AnchorConfig) {
-    this.store = typeof store === "string" ? makeStore(store) : store;
+  constructor(
+    store: string | AuditStore = "sqlite",
+    anchor?: AnchorConfig,
+    /** Ignored when `store` is an instance; give it to that instead. */
+    integrityDir?: string,
+  ) {
+    this.store = typeof store === "string" ? makeStore(store, integrityDir) : store;
     if (anchor?.committerKey) {
       this.anchorClient = new AuditAnchorClient({
         chain: anchor.chain,
@@ -184,6 +189,17 @@ export class AuditLogger {
   ): Promise<boolean> {
     if (!this.store.reserve) throw new Error("this audit store cannot hold reservations");
     return this.store.reserve(reservation, sinceMs, admit);
+  }
+
+  /** See {@link AuditStore.verifyIntegrity}. Undefined also when the store cannot tell. */
+  async verifyIntegrity(agentId: string, sinceMs = 0): Promise<string | undefined> {
+    return this.store.verifyIntegrity?.(agentId, sinceMs);
+  }
+
+  /** Unblock an agent after a person has reviewed its altered log. */
+  async acceptHistory(agentId: string): Promise<void> {
+    if (!this.store.acceptHistory) throw new Error("this audit store does not track integrity");
+    await this.store.acceptHistory(agentId);
   }
 
   /** Payments approved but not resolved: in flight, or left by a process that died. */
