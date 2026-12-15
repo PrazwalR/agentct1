@@ -1,4 +1,5 @@
-import { formatUnits } from "viem";
+import { amountText } from "../constants.js";
+import { hostOf } from "../intent/registry.js";
 import type {
   AllowlistRule,
   CounterpartyRule,
@@ -27,7 +28,6 @@ export interface RuleResult {
   escalate: boolean;
 }
 
-const usdc = (v: bigint): string => `${formatUnits(v, 6)} USDC`;
 const pass = (id: string, message: string): RuleResult => ({
   check: { id, passed: true, severity: "info", message },
   escalate: false,
@@ -41,6 +41,7 @@ export function checkSpendCap(rule: SpendCapRule, ctx: RuleContext): RuleResult 
   const amount = ctx.req.amount;
   const prior = rule.window === "transaction" ? 0n : ctx.windowedSpend(rule.window, rule.token);
   const total = prior + amount;
+  const text = (v: bigint): string => amountText(v, rule.token);
 
   if (total > rule.maxAmount) {
     return {
@@ -48,7 +49,7 @@ export function checkSpendCap(rule: SpendCapRule, ctx: RuleContext): RuleResult 
         id,
         passed: false,
         severity: "critical",
-        message: `${rule.window} spend ${usdc(total)} would exceed cap ${usdc(rule.maxAmount)}`,
+        message: `${rule.window} spend ${text(total)} would exceed cap ${text(rule.maxAmount)}`,
       },
       escalate: false,
     };
@@ -59,12 +60,12 @@ export function checkSpendCap(rule: SpendCapRule, ctx: RuleContext): RuleResult 
         id,
         passed: false,
         severity: "warning",
-        message: `amount ${usdc(amount)} over escalation threshold ${usdc(rule.escalateAbove)}`,
+        message: `amount ${text(amount)} over escalation threshold ${text(rule.escalateAbove)}`,
       },
       escalate: true,
     };
   }
-  return pass(id, `within ${rule.window} cap (${usdc(total)} / ${usdc(rule.maxAmount)})`);
+  return pass(id, `within ${rule.window} cap (${text(total)} / ${text(rule.maxAmount)})`);
 }
 
 /**
@@ -81,7 +82,7 @@ function resourceMatches(url: URL, entry: string): boolean {
   const entryPath = slash === -1 ? "" : entry.slice(slash);
   if (!entryHost) return false;
 
-  const host = url.host.toLowerCase();
+  const host = hostOf(url);
   // Exact host, or a subdomain of it — never a host that merely ends with the
   // entry's characters (`evil-api.trusted.com.attacker.net` must not match).
   const hostOk = host === entryHost || host.endsWith(`.${entryHost}`);

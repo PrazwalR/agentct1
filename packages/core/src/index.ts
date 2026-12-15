@@ -1,9 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { isAddress, type Hex } from "viem";
+import type { Hex } from "viem";
 import { wrapFetchWithPayment, x402Client } from "@x402/fetch";
 import type { PaymentRequired, PaymentRequirements } from "@x402/fetch";
-import { ExactEvmScheme, toClientEvmSigner } from "@x402/evm";
-import { HTTPFacilitatorClient } from "@x402/core/http";
+import { ExactEvmScheme } from "@x402/evm";
 import { FailoverFacilitatorClient } from "./x402/facilitator.js";
 
 import type {
@@ -14,13 +13,24 @@ import type {
   PolicyCheck,
   PolicyDecision,
   Settlement,
-  Verdict,
 } from "./types.js";
-import { DEFAULT_TESTNET_FACILITATOR, getChain } from "./constants.js";
+import {
+  aggregateVerdict,
+  blockedBy,
+  breakerBlock,
+  buildReason,
+  integrityBlock,
+  overrule,
+  snapshotRequest,
+  validateRequest,
+  validityProblem,
+} from "./decision.js";
+import { CHAINS, DEFAULT_TESTNET_FACILITATOR, getChain } from "./constants.js";
+import { errorText } from "./errors.js";
 import { assertAuthorizationMatches, authorizationNonce } from "./x402/inspect.js";
-import { makePublicClient as makePublicClientFor } from "./adapters/base.js";
-import { PolicyEvaluator, type Reservation, type ReserveResult } from "./policy/evaluator.js";
+import { PolicyEvaluator, type Reservation } from "./policy/evaluator.js";
 import { compilePolicy } from "./policy/compiler.js";
+import { parsePolicy } from "./policy/schema.js";
 import { BehavioralScorer, type BehavioralOptions } from "./behavioral/isolation.js";
 import { IntentReconciler } from "./intent/reconcile.js";
 import { ResourceRegistry } from "./intent/registry.js";
@@ -30,15 +40,17 @@ import {
   type GuardedFetchOptions,
   type IntentStore,
   type PendingPayment,
-  headerValue,
+  followPayee,
   intentStore,
   requirementsToPaymentRequest,
+  statedIntent,
+  transactionId,
 } from "./x402/interceptor.js";
 import { type WebhookEscalationOptions, createWebhookEscalation } from "./escalation/webhook.js";
 import { decisionAttrs, paymentAttrs, withSpan } from "./tracing.js";
 import { type ClientSvmSigner, registerSvmScheme } from "./x402/svm.js";
 import { SOLANA_MAINNET_CAIP2 } from "./solana.js";
-import { CircuitBreaker, type CircuitBreakerConfig } from "./circuit-breaker.js";
+import { CircuitBreaker, type CircuitBreakerConfig, isAnomaly } from "./circuit-breaker.js";
 import type { ApprovalQueue } from "./approval-queue.js";
 import type { LLMConfig } from "./llm/client.js";
 
@@ -50,8 +62,12 @@ export interface GuardConfig {
   /** Anthropic API key for NL policy compilation + intent checks. Shortcut for `llm: { apiKey }`. */
   llmApiKey?: string;
   /** LLM config for NL policy compilation + intent checks — pass { provider: "ollama" } for a
-   *  local, zero-API-key option (needs `ollama serve` running). Overrides llmApiKey if both set. */
-  llm?: LLMConfig;
+   *  local, zero-API-key option (needs `ollama serve` running). Overrides llmApiKey if both set.
+   *  Left out, an ANTHROPIC_API_KEY or OLLAMA_BASE_URL in the environment is used; pass
+   *  false to send nothing to any model. */
+  llm?: LLMConfig | false;
+  /** Skip the LLM intent check below this many USDC units (default $1). */
+  intentCheckMinAmount?: bigint;
   /**
    * Audit storage: "sqlite" (default), a SQLite path, a Postgres connection
    * string, or an AuditStore instance (for an embedded/in-memory store).
@@ -66,12 +82,15 @@ export interface GuardConfig {
   integrityDir?: string;
   /** On-chain Merkle anchor config. */
   anchor?: AnchorConfig;
-  /** x402 facilitator URL (default: Base Sepolia testnet facilitator). */
+  /** x402 facilitator URL for execute(). Required on mainnet; testnets have a default. */
   facilitatorUrl?: string;
   /** Fallback facilitator URLs, tried in order if the primary throws. */
   facilitatorFallbackUrls?: string[];
-  /** RPC override for balance reads / on-chain reads. */
-  rpcUrl?: string;
+  /**
+   * Longest time a signed payment may stay valid (default 3600 s). A server asking for
+   * more is refused: it could hold the signature and cash it in much later.
+   */
+  maxAuthorizationValiditySeconds?: number;
   /** Called on an "escalate" verdict. Return true to approve. Default: deny. */
   onEscalation?: (req: PaymentRequest, decision: PolicyDecision) => Promise<boolean>;
   /** HMAC-signed webhook for human approval on escalate (used if onEscalation unset). */
@@ -114,6 +133,9 @@ export interface HydrationReport {
 /** Default rehydration horizon: enough history to train the forest, bounded. */
 const DEFAULT_HYDRATE_LOOKBACK_MS = 30 * 86_400_000;
 
+/** Default for GuardConfig.maxAuthorizationValiditySeconds. */
+const DEFAULT_MAX_VALIDITY_SECONDS = 3600;
+
 export interface ExecuteResult {
   executed: boolean;
   decision: PolicyDecision;
@@ -134,18 +156,42 @@ export class SettlementUnconfirmedError extends Error {
     cause: unknown,
   ) {
     super(
-      `payment outcome unknown, it may have settled — do not retry blindly: ` +
-        `${cause instanceof Error ? cause.message : String(cause)}`,
+      `payment outcome unknown, it may have settled — do not retry blindly: ` + errorText(cause),
       { cause },
     );
     this.name = "SettlementUnconfirmedError";
   }
 }
 
+/**
+ * The payment WENT THROUGH, but writing it to the audit log failed. Do not retry the
+ * payment. Its reservation is still in the log and keeps counting as spent; once the
+ * store works again, record the outcome with
+ * `auditLog.resolveReservation(reservationId, settlement)`.
+ */
+export class PaymentNotRecordedError extends Error {
+  constructor(
+    readonly decision: PolicyDecision,
+    readonly settlement: Settlement,
+    readonly reservationId: string,
+    cause: unknown,
+  ) {
+    super(`payment settled but could not be recorded — do not retry it: ${errorText(cause)}`, {
+      cause,
+    });
+    this.name = "PaymentNotRecordedError";
+  }
+}
+
+/** A decision on a real payment. Only with a reservation may the payment proceed. */
+interface Admission {
+  decision: PolicyDecision;
+  reservation?: Reservation;
+}
+
 interface Spine {
   guardedClient: x402Client;
   plainClient: x402Client;
-  facilitator: HTTPFacilitatorClient | FailoverFacilitatorClient;
 }
 
 export class AgentGuard {
@@ -157,9 +203,9 @@ export class AgentGuard {
   private readonly resources = new ResourceRegistry();
   private lastHydration?: HydrationReport;
   private readonly audit: AuditLogger;
-  private readonly facilitatorUrl: string;
-  private readonly facilitatorFallbackUrls?: string[];
-  private readonly rpcUrl?: string;
+  private readonly facilitatorUrl?: string;
+  private readonly facilitatorFallbackUrls: string[];
+  private readonly maxValiditySeconds: number;
   private readonly onEscalation?: GuardConfig["onEscalation"];
   private readonly _approvalQueue?: ApprovalQueue;
   private readonly solana?: GuardConfig["solana"];
@@ -169,20 +215,30 @@ export class AgentGuard {
   private readonly shareBudget: boolean;
   /** Set while the audit log is known to be altered. Nothing is paid until accepted. */
   private integrityFault?: string;
-  /** Entries already folded into the evaluator. */
+  /**
+   * How far back the log must be checked again before anything is paid. Set while a
+   * fault stands, or when the check at startup could not be made.
+   */
+  private recheckFrom?: number;
+  /** Entries this guard already knows: its own, and those it has read. */
   private readonly absorbed = new Set<string>();
 
-  private constructor(policy: Policy, config: GuardConfig) {
+  private constructor(unchecked: Policy, config: GuardConfig) {
+    const policy = parsePolicy(unchecked);
     this.agentId = policy.agentId;
     this.wallet = config.wallet;
     this.evaluator = new PolicyEvaluator(policy);
     this.behavioral = new BehavioralScorer(policy.agentId, config.behavioral);
-    this.intent = new IntentReconciler(resolveGuardLLMConfig(config));
+    this.intent = new IntentReconciler(guardLLM(config), config.intentCheckMinAmount);
     this.audit = new AuditLogger(config.auditStore ?? "sqlite", config.anchor, config.integrityDir);
     this.shareBudget = config.hydrate !== false && this.audit.sharesReservations;
-    this.facilitatorUrl = config.facilitatorUrl ?? DEFAULT_TESTNET_FACILITATOR;
-    this.facilitatorFallbackUrls = config.facilitatorFallbackUrls;
-    this.rpcUrl = config.rpcUrl;
+    this.facilitatorUrl = config.facilitatorUrl;
+    this.facilitatorFallbackUrls = config.facilitatorFallbackUrls ?? [];
+    this.maxValiditySeconds =
+      config.maxAuthorizationValiditySeconds ?? DEFAULT_MAX_VALIDITY_SECONDS;
+    if (!(this.maxValiditySeconds > 0)) {
+      throw new RangeError("maxAuthorizationValiditySeconds must be positive");
+    }
     this._approvalQueue = config.approvalQueue;
     this.onEscalation =
       config.onEscalation ??
@@ -202,7 +258,7 @@ export class AgentGuard {
         ? await compilePolicy(
             config.policy.naturalLanguage,
             config.policy.agentId,
-            resolveGuardLLMConfig(config),
+            guardLLM(config) || undefined,
             config.policy.chain ?? config.wallet.chain,
           )
         : config.policy;
@@ -229,34 +285,29 @@ export class AgentGuard {
    *
    * Never fatal: a guard that cannot read history must still evaluate payments,
    * so a store failure degrades to a cold start rather than refusing to start.
+   *
+   * May be called again: entries already known are not counted twice.
    */
   async hydrate(lookbackMs = DEFAULT_HYDRATE_LOOKBACK_MS): Promise<HydrationReport | undefined> {
+    const since = Date.now() - lookbackMs;
+    // Before reading any row: an altered one may not even parse. And apart from reading
+    // them, so that a busy database at startup does not also cost us the history.
+    this.recheckFrom = since;
+    await this.checkIntegrity();
     try {
       // Reservations first: one resolved between the two reads then shows up in both
       // (and is counted once), rather than in neither.
       const held = await this.audit.reservations(this.agentId);
-      const since = Date.now() - lookbackMs;
-      const entries = await this.audit.listSince(this.agentId, since);
-      this.integrityFault = await this.audit.verifyIntegrity(this.agentId, since);
-      if (this.integrityFault) {
-        console.warn(
-          `agentctl: the audit log for ${this.agentId} was altered (${this.integrityFault}). ` +
-            `Payments are blocked until it is reviewed and accepted: ` +
-            `agentctl audit --agent ${this.agentId} --accept`,
-        );
-      }
-      const { intact, tampered, settled } = this.absorb(entries);
+      const { intact, tampered, settled } = this.absorb(
+        await this.audit.listSince(this.agentId, since),
+      );
       this.evaluator.setExternal(held);
-      if (entries.length === 0) return { entries: 0, settled: 0, tampered: 0, tamperedIds: [] };
-
-      // Baselines and payee bindings get intact rows only — an edited row must not be
-      // allowed to shape what "normal" looks like, or to bind a payee to a resource.
+      // Baselines get intact rows only — an edited row must not be allowed to shape what
+      // "normal" looks like.
       await this.behavioral.hydrate(settled);
-      this.resources.hydrate(settled);
-      this.breaker?.hydrate(intact);
 
       const report: HydrationReport = {
-        entries: entries.length,
+        entries: intact.length + tampered.length,
         settled: settled.length,
         tampered: tampered.length,
         tamperedIds: tampered.map((e) => e.id),
@@ -278,14 +329,57 @@ export class AgentGuard {
       // A guard that cannot read history must still evaluate payments.
       console.warn(
         `agentctl: could not rehydrate state for ${this.agentId}, starting cold — ` +
-          `${err instanceof Error ? err.message : String(err)}`,
+          errorText(err),
       );
       return undefined;
     }
   }
 
   /**
-   * Fold recorded entries into the spend windows, once each.
+   * Bring the limits up to date with what other processes have spent, so that a dry run
+   * answers from the current state. Real payments do this themselves, under a lock.
+   */
+  async refresh(): Promise<void> {
+    if (!this.shareBudget) return;
+    const since = Date.now() - this.evaluator.horizonMs;
+    this.recheckFrom = Math.min(this.recheckFrom ?? since, since);
+    await this.checkIntegrity();
+    const held = await this.audit.reservations(this.agentId);
+    this.absorb(await this.audit.listSince(this.agentId, since));
+    this.evaluator.setExternal(held);
+  }
+
+  /**
+   * Check the log as far back as is still owed. A fault found over a long period must not
+   * be cleared by looking at a shorter one, which may no longer contain it.
+   */
+  private async checkIntegrity(): Promise<void> {
+    if (this.recheckFrom === undefined) return;
+    const known = this.integrityFault;
+    try {
+      this.integrityFault = await this.audit.verifyIntegrity(this.agentId, this.recheckFrom);
+    } catch (err) {
+      // Not knowing is not a fault: a real payment checks again under the lock, and is
+      // refused if that fails too. The long check stays owed.
+      console.warn(`agentctl: could not check the log of ${this.agentId}: ${errorText(err)}`);
+      return;
+    }
+    if (!this.integrityFault) this.recheckFrom = undefined;
+    else if (!known) this.warnAltered(this.integrityFault);
+  }
+
+  private warnAltered(fault: string): void {
+    console.warn(
+      `agentctl: the audit log for ${this.agentId} was altered (${fault}). ` +
+        `Payments are blocked until it is reviewed and accepted: ` +
+        `agentctl audit --agent ${this.agentId} --accept`,
+    );
+  }
+
+  /**
+   * Fold entries this guard has not seen into its state, once each: spend windows, payee
+   * bindings and the breaker. (Not the behavioral baseline, which has to be fed in order
+   * of time and so only learns from other processes at startup.)
    *
    * Never take a stored row at face value. The spend window is rebuilt from rows
    * that claim `settlement.success`, so an attacker with database write access and
@@ -309,6 +403,9 @@ export class AgentGuard {
     // recipient a known counterparty.
     const unconfirmed = intact.filter((e) => e.settlement?.unconfirmed);
     this.evaluator.hydrate(settled, [...unconfirmed, ...tampered]);
+    // An edited row must not bind a payee to a resource either.
+    this.resources.hydrate(settled);
+    this.breaker?.hydrate(intact);
     return { intact, tampered, settled };
   }
 
@@ -373,95 +470,67 @@ export class AgentGuard {
    * Evaluate a payment against all three layers WITHOUT executing.
    * Returns a decision; call execute() (or use guardedFetch) to proceed.
    */
-  async evaluate(req: PaymentRequest): Promise<PolicyDecision> {
+  async evaluate(request: PaymentRequest): Promise<PolicyDecision> {
+    const req = snapshotRequest(request);
     return withSpan("agentctl.evaluate", paymentAttrs(req), async (span) => {
-      if (this.breaker?.isOpen()) {
-        const decision: PolicyDecision = {
-          verdict: "block",
-          riskScore: 1,
-          checks: [
-            {
-              id: "circuit-breaker",
-              passed: false,
-              severity: "critical",
-              message: "circuit breaker open — agent frozen after repeated failures",
-            },
-          ],
-          reason: "Blocked: circuit breaker open (agent frozen; reset required)",
-        };
-        span.setAttributes(decisionAttrs(decision));
-        return decision;
-      }
-
-      // Limits are rebuilt from the log, so with an altered log they mean nothing.
-      if (this.integrityFault) {
-        // Re-check first: an operator may have accepted the log since.
-        this.integrityFault = await this.audit.verifyIntegrity(
-          this.agentId,
-          Date.now() - this.evaluator.horizonMs,
-        );
-      }
-      if (this.integrityFault) {
-        const decision = integrityBlock(this.integrityFault);
-        span.setAttributes(decisionAttrs(decision));
-        return decision;
-      }
-
-      // Validate the request at the boundary rather than letting it reach signing
-      // (where it fails cryptically) or the rules (where it can pass invisibly):
-      // a negative amount is below every spend cap and would aggregate to "allow",
-      // and a malformed address matches no allowlist entry but is otherwise waved
-      // through by a policy that has no allowlist. Fail closed, auditable.
-      const invalid = validateRequest(req, this.agentId);
-      if (invalid) {
-        const decision: PolicyDecision = {
-          verdict: "block",
-          riskScore: 1,
-          checks: [invalid],
-          reason: `Blocked: ${invalid.message}`,
-        };
-        span.setAttributes(decisionAttrs(decision));
-        return decision;
-      }
-
-      const { checks: policyChecks, escalate: policyEscalate } = await this.evaluator.evaluate(req);
-      const { score, anomalyChecks } = await this.behavioral.score(req);
-      // Deterministic and free, so unlike the LLM check it runs at every amount —
-      // which is what gives sub-threshold micropayments any intent coverage at all.
-      const bindingCheck = this.resources.check(req);
-      const intentCheck = await this.intent.check(req);
-      const checks: PolicyCheck[] = [...policyChecks, ...anomalyChecks, bindingCheck, intentCheck];
-
-      const verdict = aggregateVerdict(checks, score, {
-        anomalyThreshold: this.evaluator.anomalyThreshold,
-        anomalyAction: this.evaluator.anomalyAction,
-        policyEscalate,
-      });
-
-      const decision: PolicyDecision = {
-        verdict,
-        riskScore: score,
-        checks,
-        reason: buildReason(verdict, checks, score),
-      };
+      const decision = await this.decide(req);
       span.setAttributes(decisionAttrs(decision));
       return decision;
     });
+  }
+
+  private async decide(req: PaymentRequest): Promise<PolicyDecision> {
+    if (this.breaker?.isOpen()) return breakerBlock();
+
+    // Limits are rebuilt from the log, so with an altered log they mean nothing. Check
+    // again first: an operator may have accepted the log since.
+    await this.checkIntegrity();
+    if (this.integrityFault) return integrityBlock(this.integrityFault);
+
+    // Validate the request at the boundary rather than letting it reach signing
+    // (where it fails cryptically) or the rules (where it can pass invisibly):
+    // a negative amount is below every spend cap and would aggregate to "allow",
+    // and a malformed address matches no allowlist entry but is otherwise waved
+    // through by a policy that has no allowlist. Fail closed, auditable.
+    const invalid = validateRequest(req, this.agentId);
+    if (invalid) return blockedBy(invalid);
+
+    const rules = await this.evaluator.evaluate(req);
+    const { score, anomalyChecks } = await this.behavioral.score(req);
+    // Deterministic and free, so unlike the LLM check it runs at every amount —
+    // which is what gives sub-threshold micropayments any intent coverage at all.
+    const binding = this.resources.check(req);
+    const intent = await this.intent.check(req);
+    const checks: PolicyCheck[] = [...rules.checks, ...anomalyChecks, binding, intent.check];
+
+    const verdict = aggregateVerdict(checks, score, {
+      anomalyThreshold: this.evaluator.anomalyThreshold,
+      anomalyAction: this.evaluator.anomalyAction,
+      policyEscalate: rules.escalate || intent.escalate,
+    });
+    return { verdict, riskScore: score, checks, reason: buildReason(verdict, checks, score) };
   }
 
   /**
    * Evaluate, and if allowed, settle the payment programmatically via the x402
    * facilitator (no HTTP 402 required). Records to the audit log regardless.
    *
-   * Throws {@link SettlementUnconfirmedError} if the facilitator call fails without
-   * a definite answer.
+   * If the facilitator says the payment failed, `executed` is false but the settlement is
+   * `unconfirmed` and counts as spent: the signature was handed out and stays valid until
+   * it expires, whatever the facilitator says about it.
+   *
+   * Throws {@link SettlementUnconfirmedError} if the facilitator gives no answer, and
+   * {@link PaymentNotRecordedError} if the payment settled but the log could not be
+   * written. Neither may be retried blindly.
    */
-  async execute(req: PaymentRequest): Promise<ExecuteResult> {
+  async execute(request: PaymentRequest): Promise<ExecuteResult> {
+    const req = snapshotRequest(request);
     return withSpan("agentctl.execute", paymentAttrs(req), async (span) => {
+      const facilitator = this.facilitator();
       const { decision, reservation } = await this.runGuard(req);
       span.setAttributes(decisionAttrs(decision));
       if (!reservation) {
-        await this.audit.record(req, decision);
+        await this.recordRefusal(req, decision);
         span.setAttribute("agentctl.executed", false);
         return {
           executed: false,
@@ -470,11 +539,12 @@ export class AgentGuard {
             decision.verdict === "block" ? "blocked by policy" : "escalation denied/timed out",
         };
       }
+      const pending: PendingPayment = { req, decision, reservation };
 
-      let settle: () => ReturnType<Spine["facilitator"]["settle"]>;
+      let settle: () => ReturnType<FailoverFacilitatorClient["settle"]>;
       let nonce: Hex | undefined;
       try {
-        const { plainClient, facilitator } = await this.ensureSpine();
+        const { plainClient } = await this.ensureSpine();
         const paymentRequired = this.toPaymentRequired(req);
         const requirements = paymentRequired.accepts[0];
         if (!requirements) throw new Error("internal: no payment requirements built");
@@ -486,27 +556,42 @@ export class AgentGuard {
         settle = () => facilitator.settle(payload, requirements);
       } catch (err) {
         // Nothing left this process, so the budget is safe to give back.
-        await this.finalize({ req, decision, reservation });
+        await this.finalizeOrWarn(pending);
         throw err;
       }
 
-      let settleResp: Awaited<ReturnType<typeof settle>>;
+      let answer: Awaited<ReturnType<typeof settle>>;
       try {
-        settleResp = await settle();
+        answer = await settle();
       } catch (err) {
-        const settlement = this.unconfirmedSettlement(nonce);
-        await this.finalize({ req, decision, reservation }, settlement);
+        const settlement: Settlement = { success: false, unconfirmed: true, nonce };
+        await this.finalizeOrWarn(pending, settlement);
         throw new SettlementUnconfirmedError(decision, settlement, err);
       }
-      const settlement: Settlement = {
-        txHash: settleResp.success ? (settleResp.transaction as Hex) : undefined,
-        success: settleResp.success,
-        facilitator: this.facilitatorUrl,
-      };
-      await this.finalize({ req, decision, reservation }, settlement);
+
+      const settlement: Settlement = answer.success
+        ? {
+            success: true,
+            txHash: transactionId(answer.transaction),
+            facilitator: answer.facilitator,
+          }
+        : { success: false, unconfirmed: true, nonce, facilitator: answer.facilitator };
+      const unrecorded = await this.finalizeOrWarn(pending, settlement);
+      if (unrecorded && settlement.success) {
+        throw new PaymentNotRecordedError(decision, settlement, reservation.id, unrecorded);
+      }
+      if (unrecorded) throw new SettlementUnconfirmedError(decision, settlement, unrecorded);
+
       span.setAttribute("agentctl.executed", settlement.success);
       if (settlement.txHash) span.setAttribute("agentctl.tx_hash", settlement.txHash);
-      return { executed: settlement.success, decision, settlement, reason: settleResp.errorReason };
+      return {
+        executed: settlement.success,
+        decision,
+        settlement,
+        reason: settlement.success
+          ? undefined
+          : `facilitator refused: ${answer.errorReason ?? "no reason given"} (still counts as spent)`,
+      };
     });
   }
 
@@ -518,23 +603,29 @@ export class AgentGuard {
    *
    * `approval` is a person's answer to an earlier "escalate". Without one, an
    * escalation is returned unrecorded so the caller can go and ask.
+   *
+   * `id` is the reservation's id, if the caller wants to choose it: one that is cut off
+   * before it hears back can then still report the outcome. It must be unique.
    */
   async reservePayment(
-    req: PaymentRequest,
+    request: PaymentRequest,
     approval?: boolean,
+    id?: string,
   ): Promise<{ decision: PolicyDecision; id?: string }> {
     if (!this.shareBudget) {
       throw new Error("reservePayment needs an audit store with reservations, and hydrate on");
     }
+    const req = snapshotRequest(request);
     let undecided = false;
-    const { decision, reservation } = await this.runGuard(req, async () => {
+    const ask = async (): Promise<boolean> => {
       undecided = approval === undefined;
       return approval === true;
-    });
+    };
+    const { decision, reservation } = await this.runGuard(req, ask, id);
     if (reservation && approval !== false) return { decision, id: reservation.id };
     // Refused, or a person said no to something that has since become allowable.
     if (reservation) await this.finalize({ req, decision, reservation });
-    else if (!undecided) await this.audit.record(req, decision);
+    else if (!undecided) await this.recordRefusal(req, decision);
     return { decision };
   }
 
@@ -546,16 +637,14 @@ export class AgentGuard {
   async guardedFetch(opts: GuardedFetchOptions = {}): Promise<typeof fetch> {
     const { guardedClient } = await this.ensureSpine();
     const baseFetch = opts.fetch ?? fetch;
-    const wrapped = wrapFetchWithPayment(baseFetch, guardedClient);
-
     return (async (
       input: Parameters<typeof fetch>[0],
       init?: Parameters<typeof fetch>[1],
     ): Promise<Response> => {
-      const intent = headerValue(init?.headers, "x-agent-intent");
       const resourceUrl =
         typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      const store: IntentStore = { intent, resourceUrl, pending: [] };
+      const store: IntentStore = { intent: statedIntent(input, init), resourceUrl, pending: [] };
+      const wrapped = wrapFetchWithPayment(followPayee(baseFetch, store), guardedClient);
 
       return intentStore.run(store, async () => {
         try {
@@ -577,7 +666,10 @@ export class AgentGuard {
           // Approved payments the response hook never saw: signing failed, or the
           // connection dropped after the server may have received the signature.
           for (const p of store.pending.splice(0)) {
-            await this.finalize(p, p.signed ? this.unconfirmedSettlement(p.nonce) : undefined);
+            await this.finalizeOrWarn(
+              p,
+              p.signed ? { success: false, unconfirmed: true, nonce: p.nonce } : undefined,
+            );
           }
         }
       });
@@ -590,23 +682,38 @@ export class AgentGuard {
   private async runGuard(
     req: PaymentRequest,
     onEscalation = this.onEscalation,
-  ): Promise<{ decision: PolicyDecision; reservation?: Reservation }> {
+    id: string = randomUUID(),
+  ): Promise<Admission> {
     const decision = await this.evaluate(req);
     // An allowed payment reserves before the breaker hears about it, so that losing
     // the race for the last of the budget is recorded as the block it is.
-    const outcome = decision.verdict === "allow" ? await this.reserve(req, decision) : { decision };
+    const outcome =
+      decision.verdict === "allow" ? await this.reserve(req, decision, id) : { decision };
     // Feed real payment attempts to the breaker (dry-run evaluate() does not record).
-    const anomaly = decision.checks.some((c) => !c.passed && c.id.startsWith("behavioral-"));
-    this.breaker?.record(outcome.decision.verdict, anomaly);
+    this.breaker?.record(outcome.decision.verdict, isAnomaly(decision));
     if (decision.verdict !== "escalate") return outcome;
 
-    const approved = onEscalation ? await onEscalation(req, decision) : false;
-    if (!approved) return { decision };
+    if (!(await this.approved(req, decision, onEscalation))) return { decision };
     // Approval can take minutes; the budget may be gone. A person can approve an
     // escalation, not a payment over the hard cap.
-    const late = await this.reserve(req, decision);
+    const late = await this.reserve(req, decision, id);
     if (!late.reservation) this.breaker?.record("block", false);
     return late;
+  }
+
+  /** Ask for approval. No handler, or one that fails, means no. */
+  private async approved(
+    req: PaymentRequest,
+    decision: PolicyDecision,
+    ask: GuardConfig["onEscalation"],
+  ): Promise<boolean> {
+    if (!ask) return false;
+    try {
+      return (await ask(req, decision)) === true;
+    } catch (err) {
+      console.warn(`agentctl: the escalation handler failed, payment denied: ${errorText(err)}`);
+      return false;
+    }
   }
 
   /**
@@ -616,42 +723,55 @@ export class AgentGuard {
   private async reserve(
     req: PaymentRequest,
     decision: PolicyDecision,
-  ): Promise<{ decision: PolicyDecision; reservation?: Reservation }> {
-    const id = randomUUID();
-    let res: ReserveResult | undefined;
-    if (this.shareBudget) {
-      const timestamp = Date.now();
-      try {
-        await this.audit.reserve(
-          { id, timestamp, agentId: this.agentId, request: req, decision },
-          timestamp - this.evaluator.horizonMs,
-          (state) => {
+    id: string,
+  ): Promise<Admission> {
+    if (!this.shareBudget) return this.admit(req, id, decision);
+    let res: Admission | undefined;
+    const timestamp = Date.now();
+    const since = timestamp - this.evaluator.horizonMs;
+    try {
+      await this.audit.reserve(
+        { id, timestamp, agentId: this.agentId, request: req, decision },
+        since,
+        (state) => {
+          if (state.fault) {
+            this.recheckFrom = Math.min(this.recheckFrom ?? since, since);
+            if (!this.integrityFault) this.warnAltered(state.fault);
             this.integrityFault = state.fault;
-            if (state.fault) return false;
-            this.absorb(state.entries);
-            this.evaluator.setExternal(state.reservations);
-            res = this.evaluator.reserve(req, id);
-            return res.ok;
-          },
-        );
-      } catch (err) {
-        if (res?.ok) res.reservation.release();
-        throw err;
+            res = { decision: integrityBlock(state.fault) };
+            return false;
+          }
+          this.absorb(state.entries);
+          this.evaluator.setExternal(state.reservations);
+          res = this.admit(req, id, decision);
+          return res.reservation !== undefined;
+        },
+      );
+    } catch (err) {
+      if (res?.reservation) {
+        // The store may have kept the reservation before it failed. Nothing was signed.
+        await this.finalizeOrWarn({ req, decision, reservation: res.reservation });
       }
+      throw err;
     }
+    if (!res) throw new Error("the audit store did not ask whether to admit the payment");
+    return res;
+  }
+
+  /**
+   * The last word on a payment, with everything known at this moment. Synchronous: what
+   * it checks cannot change before the budget is held.
+   */
+  private admit(req: PaymentRequest, id: string, decision: PolicyDecision): Admission {
+    // Another process, or the wait for an approval, may have changed these since.
     if (this.integrityFault) return { decision: integrityBlock(this.integrityFault) };
-    res ??= this.evaluator.reserve(req, id);
-    if (res.ok) return { decision, reservation: res.reservation };
-    const ids = new Set(res.failed.map((c) => c.id));
-    const checks = [...decision.checks.filter((c) => !ids.has(c.id)), ...res.failed];
-    return {
-      decision: {
-        ...decision,
-        verdict: "block",
-        checks,
-        reason: buildReason("block", checks, decision.riskScore),
-      },
-    };
+    if (this.breaker?.isOpen()) return { decision: breakerBlock() };
+    const binding = this.resources.check(req);
+    if (!binding.passed) return { decision: overrule(decision, [binding]) };
+    const res = this.evaluator.reserve(req, id);
+    return res.ok
+      ? { decision, reservation: res.reservation }
+      : { decision: overrule(decision, res.failed) };
   }
 
   /**
@@ -661,45 +781,97 @@ export class AgentGuard {
    */
   private async finalize(p: PendingPayment, settlement?: Settlement): Promise<void> {
     if (settlement?.success) {
-      p.reservation?.commit();
+      p.reservation.commit();
       await this.behavioral.observe(p.req);
       this.resources.bind(p.req.resourceUrl, p.req.recipient);
     } else if (settlement?.unconfirmed) {
-      p.reservation?.hold();
+      p.reservation.hold();
     } else {
-      p.reservation?.release();
+      p.reservation.release();
     }
-    await this.audit.record(p.req, p.decision, settlement, p.reservation?.id);
+    this.absorbed.add(p.reservation.id);
+    await this.audit.record(p.req, p.decision, settlement, p.reservation.id);
   }
 
-  /** The nonce lets an operator look the authorization up on chain. */
-  private unconfirmedSettlement(nonce?: Hex): Settlement {
-    return { success: false, unconfirmed: true, nonce, facilitator: this.facilitatorUrl };
+  /**
+   * finalize() for when something more important than a failed write is under way. Returns
+   * the failure. The stored reservation then stays open and keeps counting as spent.
+   */
+  private async finalizeOrWarn(
+    p: PendingPayment,
+    settlement?: Settlement,
+  ): Promise<Error | undefined> {
+    try {
+      await this.finalize(p, settlement);
+      return undefined;
+    } catch (err) {
+      const outcome = settlement?.success
+        ? `SETTLED (tx ${settlement.txHash ?? "unknown"})`
+        : settlement
+          ? "may have settled"
+          : "was not sent";
+      console.error(
+        `agentctl: could not record payment ${p.reservation.id}, which ${outcome}: ` +
+          errorText(err),
+      );
+      return err instanceof Error ? err : new Error(String(err));
+    }
+  }
+
+  /**
+   * Log a payment that was not made. If that fails the refusal still stands, so say so
+   * and carry on rather than hide the decision behind a database error.
+   */
+  private async recordRefusal(req: PaymentRequest, decision: PolicyDecision): Promise<void> {
+    const id = randomUUID();
+    this.absorbed.add(id);
+    try {
+      await this.audit.record(req, decision, undefined, id);
+    } catch (err) {
+      console.error(`agentctl: could not record a refused payment: ${errorText(err)}`);
+    }
+  }
+
+  /** Where execute() settles. Throws before anything is approved if it has nowhere to. */
+  private facilitator(): FailoverFacilitatorClient {
+    const testnet = CHAINS[this.wallet.chain]?.viemChain.testnet === true;
+    const primary = this.facilitatorUrl ?? (testnet ? DEFAULT_TESTNET_FACILITATOR : undefined);
+    if (!primary) {
+      throw new Error(`execute() on ${this.wallet.chain} needs a facilitatorUrl`);
+    }
+    return FailoverFacilitatorClient.fromUrls([primary, ...this.facilitatorFallbackUrls]);
   }
 
   private async ensureSpine(): Promise<Spine> {
     if (this.spine) return this.spine;
     const account = await this.wallet.getSigner();
-    const publicClient = makePublicClientFor(this.wallet.chain, this.rpcUrl);
-    const signer = toClientEvmSigner(account, publicClient);
-    const facilitator =
-      this.facilitatorFallbackUrls && this.facilitatorFallbackUrls.length > 0
-        ? FailoverFacilitatorClient.fromUrls([this.facilitatorUrl, ...this.facilitatorFallbackUrls])
-        : new HTTPFacilitatorClient({ url: this.facilitatorUrl });
+    // Only what signing the payment itself takes. Given chain access as well, the scheme
+    // answers a server's gas-sponsoring offer by signing an unlimited token approval,
+    // which no policy has seen and no log would show.
+    const signer: ConstructorParameters<typeof ExactEvmScheme>[0] = {
+      address: account.address,
+      signTypedData: (message) => account.signTypedData(message),
+    };
     const network = this.wallet.chain as `${string}:${string}`;
 
+    // x402's own limit ($1 per payment) is off: the policy decides here.
     const guardedClient = new x402Client()
+      .setSpendControls(false)
       .register(network, new ExactEvmScheme(signer))
       .onBeforePaymentCreation(async (ctx) => {
         const store = intentStore.getStore();
-        const req = requirementsToPaymentRequest(ctx.selectedRequirements, this.agentId, store);
-        const { decision, reservation } = await this.runGuard(req);
+        const terms = ctx.selectedRequirements;
+        const req = snapshotRequest(requirementsToPaymentRequest(terms, this.agentId, store));
+        const overlong = validityProblem(terms.maxTimeoutSeconds, this.maxValiditySeconds);
+        const { decision, reservation } = overlong
+          ? { decision: blockedBy(overlong), reservation: undefined }
+          : await this.runGuard(req);
         if (!reservation) {
           // Record HERE, not in onPaymentResponse: aborting makes the x402 client
           // throw, so the response hook never fires and a blocked payment — the
           // exact event the audit trail exists to capture — would go unrecorded.
           if (store) store.refused = decision;
-          await this.audit.record(req, decision);
+          await this.recordRefusal(req, decision);
           return { abort: true, reason: decision.reason };
         }
         store?.pending.push({ req, decision, reservation });
@@ -722,17 +894,17 @@ export class AgentGuard {
         // Only a success is taken at its word. The resource server holds a signature
         // it can still redeem, so "it failed" (or silence) from that server must not
         // free up budget: a dishonest one could collect many payments past the cap.
+        // The server also chose who settles, so no facilitator is named here.
         const settlement: Settlement = ctx.settleResponse?.success
-          ? {
-              txHash: ctx.settleResponse.transaction as Hex,
-              success: true,
-              facilitator: this.facilitatorUrl,
-            }
-          : this.unconfirmedSettlement(pending.nonce);
-        await this.finalize(pending, settlement);
+          ? { success: true, txHash: transactionId(ctx.settleResponse.transaction) }
+          : { success: false, unconfirmed: true, nonce: pending.nonce };
+        // The caller has paid for this response and must get it, recorded or not.
+        await this.finalizeOrWarn(pending, settlement);
       });
 
-    const plainClient = new x402Client().register(network, new ExactEvmScheme(signer));
+    const plainClient = new x402Client()
+      .setSpendControls(false)
+      .register(network, new ExactEvmScheme(signer));
 
     if (this.solana) {
       const svmNetwork = this.solana.network ?? SOLANA_MAINNET_CAIP2;
@@ -740,7 +912,7 @@ export class AgentGuard {
       registerSvmScheme(plainClient, this.solana.signer, svmNetwork);
     }
 
-    this.spine = { guardedClient, plainClient, facilitator };
+    this.spine = { guardedClient, plainClient };
     return this.spine;
   }
 
@@ -752,7 +924,7 @@ export class AgentGuard {
       asset: req.token,
       amount: req.amount.toString(),
       payTo: req.recipient,
-      maxTimeoutSeconds: 3600,
+      maxTimeoutSeconds: Math.min(DEFAULT_MAX_VALIDITY_SECONDS, this.maxValiditySeconds),
       extra: { name: chain.usdcDomain.name, version: chain.usdcDomain.version },
     };
     return {
@@ -763,107 +935,9 @@ export class AgentGuard {
   }
 }
 
-/**
- * Why an address is unacceptable, or null if it is fine.
- *
- * A mixed-case address is held to its EIP-55 checksum — that is precisely what the
- * checksum exists to catch, and a payment to a corrupted address is unrecoverable.
- * All-lowercase addresses (the common unchecksummed convention) are accepted.
- */
-function addressProblem(value: string): string | null {
-  if (!isAddress(value, { strict: false })) return "is not a valid address";
-  if (!isAddress(value)) return "has an invalid EIP-55 checksum (corrupted or mistyped?)";
-  return null;
-}
-
-function integrityBlock(fault: string): PolicyDecision {
-  return {
-    verdict: "block",
-    riskScore: 1,
-    checks: [
-      {
-        id: "audit-integrity",
-        passed: false,
-        severity: "critical",
-        message: `audit log was altered: ${fault}`,
-      },
-    ],
-    reason: `Blocked: audit log was altered (${fault}); an operator must review and accept it`,
-  };
-}
-
-/** Boundary validation: returns a failing check, or null when the request is well-formed. */
-function validateRequest(req: PaymentRequest, agentId: string): PolicyCheck | null {
-  const bad = (id: string, message: string): PolicyCheck => ({
-    id,
-    passed: false,
-    severity: "critical",
-    message,
-  });
-  // Budgets and history are kept per agent; a payment logged under another id would
-  // never count against this one.
-  if (req.agentId !== agentId) {
-    return bad("agent-mismatch", `request is for agent ${req.agentId}, this guard is ${agentId}`);
-  }
-  if (req.amount <= 0n) {
-    return bad("invalid-amount", `payment amount must be positive (got ${req.amount})`);
-  }
-  // Solana addresses are base58, not hex — only apply the EVM check on EVM chains.
-  if (req.chain.startsWith("eip155:")) {
-    for (const [field, value] of [
-      ["recipient", req.recipient],
-      ["token", req.token],
-    ] as const) {
-      const problem = addressProblem(value);
-      if (problem) return bad(`invalid-${field}`, `${field} ${problem} (got ${value})`);
-    }
-  }
-  if (!/^[a-z0-9-]{3,8}:[a-zA-Z0-9._-]{1,32}$/.test(req.chain)) {
-    return bad("invalid-chain", `chain is not a valid CAIP-2 id (got ${req.chain})`);
-  }
-  return null;
-}
-
-/**
- * Aggregate the three layers into a verdict. Policy/intent criticals (allowlist,
- * spend-cap, intent mismatch) always hard-block; behavioral anomalies — including a
- * critical amount spike — are routed through anomalyAction so an operator who chose
- * "escalate" gets an escalation, not a silent hard block.
- */
-export function aggregateVerdict(
-  checks: PolicyCheck[],
-  score: number,
-  opts: { anomalyThreshold: number; anomalyAction: "block" | "escalate"; policyEscalate: boolean },
-): Verdict {
-  const hardCritical = checks.some(
-    (c) => !c.passed && c.severity === "critical" && !c.id.startsWith("behavioral-"),
-  );
-  const behavioralCritical = checks.some(
-    (c) => !c.passed && c.severity === "critical" && c.id.startsWith("behavioral-"),
-  );
-  const anomalyTriggered = score >= opts.anomalyThreshold || behavioralCritical;
-
-  if (hardCritical || (anomalyTriggered && opts.anomalyAction === "block")) return "block";
-  if (opts.policyEscalate || (anomalyTriggered && opts.anomalyAction === "escalate")) {
-    return "escalate";
-  }
-  return "allow";
-}
-
 /** `llm` (if set) takes precedence; `llmApiKey` is a back-compat shortcut for Anthropic. */
-function resolveGuardLLMConfig(config: GuardConfig): LLMConfig {
+function guardLLM(config: GuardConfig): LLMConfig | false {
   return config.llm ?? (config.llmApiKey ? { apiKey: config.llmApiKey } : {});
-}
-
-function buildReason(verdict: Verdict, checks: PolicyCheck[], score: number): string {
-  const risk = `risk ${score.toFixed(2)}`;
-  if (verdict === "allow") return `Allowed (${risk})`;
-  const failed = checks
-    .filter((c) => !c.passed)
-    .map((c) => c.message)
-    .join("; ");
-  const verb = verdict === "block" ? "Blocked" : "Escalated";
-  return failed ? `${verb} (${risk}): ${failed}` : `${verb} (${risk})`;
 }
 
 /** Convenience factory. */
@@ -880,7 +954,7 @@ export { createRemoteSignerAccount, eip712ToJson } from "./adapters/remote-signe
 export type { CircleAdapterConfig } from "./adapters/circle.js";
 export type { PrivyAdapterConfig } from "./adapters/privy.js";
 export { compilePolicy, compilePolicyObject } from "./policy/compiler.js";
-export { callLLM, resolveLLMConfig } from "./llm/client.js";
+export { LLMUnavailableError, callLLM, resolveLLMConfig } from "./llm/client.js";
 export type { LLMConfig, LLMProvider, LLMCallParams } from "./llm/client.js";
 export { ResourceRegistry } from "./intent/registry.js";
 export { PolicyEvaluator } from "./policy/evaluator.js";
@@ -893,6 +967,7 @@ export { simulatePolicy } from "./policy/simulate.js";
 export type { SimulationResult, SimulationEntry } from "./policy/simulate.js";
 export { CircuitBreaker } from "./circuit-breaker.js";
 export type { CircuitBreakerConfig, CircuitState } from "./circuit-breaker.js";
+export { aggregateVerdict } from "./decision.js";
 export { report } from "./analytics.js";
 export type { AnalyticsReport, CounterpartyStat } from "./analytics.js";
 export { ApprovalQueue } from "./approval-queue.js";
@@ -913,14 +988,15 @@ export type {
   EscalationResponseBody,
   VerifyWebhookOptions,
 } from "./escalation/webhook.js";
-export { AuditLogger, hashEntry, recomputeEntryHash } from "./audit/logger.js";
+export { AuditLogger, defaultStore, hashEntry, recomputeEntryHash } from "./audit/logger.js";
 export type { AnchorConfig, FlushResult, EntryProof, ReconcileResult } from "./audit/logger.js";
 export { SqliteAuditStore } from "./audit/store.js";
 export type { AuditStore, PaymentReservation, SpendState, StoredEntry } from "./audit/store.js";
 export { PostgresAuditStore } from "./audit/postgres-store.js";
-export { MerkleAuditBatch, entryToLeaf, LEAF_TYPES } from "./audit/merkle.js";
+export type { PostgresPool } from "./audit/postgres-store.js";
+export { MerkleAuditBatch, entryToLeaf, LEAF_TYPES, ZERO_ROOT } from "./audit/merkle.js";
 export type { LeafContext, LeafTuple } from "./audit/merkle.js";
-export { AuditAnchorClient, AUDIT_ANCHOR_ABI, ZERO_ROOT } from "./audit/anchor.js";
+export { AuditAnchorClient, AUDIT_ANCHOR_ABI } from "./audit/anchor.js";
 export type { AnchorClientConfig, CommitResult, LeafFields, OnChainBatch } from "./audit/anchor.js";
 export {
   signEIP3009Authorization,
@@ -956,9 +1032,11 @@ export {
   DEFAULT_TESTNET_FACILITATOR,
   USDC_DECIMALS,
   EIP3009_TOKENS,
+  amountText,
   getChain,
   recommendedAuthMethod,
 } from "./constants.js";
+export { errorText } from "./errors.js";
 export type {
   SignedAuthorization,
   SignedPermit2Authorization,

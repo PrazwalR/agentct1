@@ -15,23 +15,24 @@ export const TRANSFER_WITH_AUTHORIZATION_TYPES = {
   ],
 } as const;
 
-/** Cryptographically random 32-byte nonce — EIP-3009 replay protection. */
+/** Cryptographically random 32-byte nonce. The token accepts each one only once. */
 export function randomNonce(): Hex {
   return `0x${randomBytes(32).toString("hex")}`;
 }
 
 /**
- * Tracks issued-but-unsettled EIP-3009 nonces (guide Part 2.6) so a network retry
- * that re-signs never reuses an outstanding nonce and produces a double-spend.
+ * Tracks issued-but-unsettled EIP-3009 nonces, so that two different payments never
+ * share one: only the first to reach the chain would go through. (Reusing a nonce to
+ * retry the SAME payment is what prevents paying twice; sign that without a tracker.)
  * Reserve at sign time; release on settle/expiry.
  */
 export class InFlightNonceTracker {
   private readonly inflight = new Set<string>();
 
-  /** Reserve a unique nonce (regenerating if a supplied/random one is outstanding). */
+  /** Reserve a nonce. Throws if a supplied one is outstanding: swapping it would pay twice. */
   reserve(nonce?: Hex): Hex {
-    let n = nonce ?? randomNonce();
-    while (this.inflight.has(n.toLowerCase())) n = randomNonce();
+    const n = nonce ?? randomNonce();
+    if (this.inflight.has(n.toLowerCase())) throw new Error(`nonce ${n} is already in flight`);
     this.inflight.add(n.toLowerCase());
     return n;
   }
@@ -65,6 +66,9 @@ export interface SignAuthorizationOptions {
  *
  * Does NOT settle. Used by the manual (non-x402) payment path and to produce
  * a signed authorization that can be inspected against the policy decision.
+ *
+ * Only for USDC: the signature is made out to the chain's USDC contract, so a request
+ * for any other token would move USDC instead. Use Permit2 for those.
  */
 export async function signEIP3009Authorization(
   req: PaymentRequest,
@@ -72,6 +76,9 @@ export async function signEIP3009Authorization(
   opts: SignAuthorizationOptions = {},
 ): Promise<SignedAuthorization> {
   const chain = getChain(req.chain);
+  if (req.token.toLowerCase() !== chain.usdc.toLowerCase()) {
+    throw new Error(`EIP-3009 signing supports only USDC (${chain.usdc}), not ${req.token}`);
+  }
   const now = Math.floor(Date.now() / 1000);
   const authorization = {
     from: account.address,

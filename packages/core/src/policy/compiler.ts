@@ -1,7 +1,7 @@
 import type { Address } from "viem";
 import type { Policy, PolicyRule } from "../types.js";
 import { getChain, usdToTokenUnits } from "../constants.js";
-import { type LLMConfig, callLLM } from "../llm/client.js";
+import { type LLMConfig, callLLM, extractJson } from "../llm/client.js";
 import { type RuleInput, compilerOutputSchema } from "./schema.js";
 
 const COMPILER_SYSTEM_PROMPT = `You are a policy compiler for AI agent payments.
@@ -33,7 +33,7 @@ mention night/business hours, add a time-window rule.`;
  *
  * `chain` selects which chain's USDC address spend-cap rules are denominated
  * in (default Base Sepolia, back-compat). Get this wrong and a spend-cap rule
- * silently never matches the payment token it's evaluated against — pass the
+ * covers a different token, so every payment is blocked as uncovered — pass the
  * chain the guard will actually run on.
  */
 export async function compilePolicy(
@@ -43,15 +43,22 @@ export async function compilePolicy(
   chain?: string,
 ): Promise<Policy> {
   const cfg: LLMConfig = typeof llm === "string" ? { apiKey: llm } : (llm ?? {});
-  const text = await callLLM(cfg, {
-    system: COMPILER_SYSTEM_PROMPT,
-    prompt: naturalLanguage,
-    maxTokens: 1500,
-    json: true,
-  });
-  const json = extractJson(text);
-
-  return compilePolicyObject(json, agentId, naturalLanguage, chain);
+  const text = await callLLM(
+    // Writing a policy happens once, with a person waiting; a local model may be slow.
+    { timeoutMs: 120_000, ...cfg },
+    {
+      system: COMPILER_SYSTEM_PROMPT,
+      prompt: naturalLanguage,
+      maxTokens: 1500,
+      json: true,
+    },
+  );
+  const policy = compilePolicyObject(extractJson(text), agentId, naturalLanguage, chain);
+  // A model that understood nothing must not produce a policy that allows everything.
+  if (policy.rules.length === 0) {
+    throw new Error("the policy text produced no rules; state a limit, e.g. 'max $20 per day'");
+  }
+  return policy;
 }
 
 /**
@@ -79,15 +86,6 @@ export function compilePolicyObject(
     anomalyAction: parsed.data.anomalyAction,
     sourceText,
   };
-}
-
-/** Parse JSON from a model response, tolerating stray markdown fences. */
-function extractJson(text: string): unknown {
-  const cleaned = text.replace(/```json|```/g, "").trim();
-  const start = cleaned.indexOf("{");
-  const end = cleaned.lastIndexOf("}");
-  const slice = start >= 0 && end > start ? cleaned.slice(start, end + 1) : cleaned;
-  return JSON.parse(slice);
 }
 
 /** Convert a validated USD-denominated rule into a runtime PolicyRule (token units). */

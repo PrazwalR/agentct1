@@ -69,7 +69,9 @@ export class PolicyEvaluator {
   /** How far back any rule looks. */
   readonly horizonMs: number;
 
-  private readonly payments: SpendRecord[] = [];
+  private payments: SpendRecord[] = [];
+  /** This run's settled spend that prune() dropped, by token. */
+  private readonly sessionSpend = new Map<string, bigint>();
   /** Payments other processes have in flight, as of the last look at the store. */
   private external: SpendRecord[] = [];
   private readonly seen = new Set<string>();
@@ -83,8 +85,8 @@ export class PolicyEvaluator {
     );
   }
 
-  async evaluate(req: PaymentRequest): Promise<EvaluationResult> {
-    const ctx = this.context(req, Date.now());
+  async evaluate(req: PaymentRequest, now = Date.now()): Promise<EvaluationResult> {
+    const ctx = this.context(req, now);
     const checks: PolicyCheck[] = [];
     let escalate = false;
     let spendCapRules = 0;
@@ -98,16 +100,14 @@ export class PolicyEvaluator {
       }
       if (res.escalate) escalate = true;
     }
-    // A policy that declares spend-cap rules but none of them target this
-    // payment's token silently gives it zero cap coverage (checkSpendCap skips
-    // a non-matching token with no check entry at all). Surface that instead of
-    // letting it pass invisibly — non-blocking (passed: true), purely visibility.
+    // The seller names the token. If the policy caps spending but none of its caps
+    // cover this token, the payment would be unlimited, so refuse it.
     if (spendCapRules > 0 && spendCapApplied === 0) {
       checks.push({
         id: "spend-cap-coverage",
-        passed: true,
-        severity: "warning",
-        message: `no spend-cap rule targets token ${req.token} — this payment has no cap coverage`,
+        passed: false,
+        severity: "critical",
+        message: `no spend cap covers token ${req.token}; add one to allow payments in it`,
       });
     }
     return { checks, escalate };
@@ -125,6 +125,7 @@ export class PolicyEvaluator {
    * store's lock, after hydrate() and setExternal(), to cover other processes too.
    */
   reserve(req: PaymentRequest, id: string = randomUUID(), now = Date.now()): ReserveResult {
+    this.prune(now);
     const ctx = this.context(req, now);
     const failed: PolicyCheck[] = [];
     for (const rule of this.policy.rules) {
@@ -225,6 +226,17 @@ export class PolicyEvaluator {
       }));
   }
 
+  /** Forget settled payments no rule can see any more, keeping what "session" needs. */
+  private prune(now: number): void {
+    const cutoff = now - this.horizonMs;
+    const old = (p: SpendRecord): boolean => !p.pending && p.ts <= cutoff;
+    for (const p of this.payments) {
+      if (!old(p) || p.hydrated) continue;
+      this.sessionSpend.set(p.token, (this.sessionSpend.get(p.token) ?? 0n) + p.amount);
+    }
+    this.payments = this.payments.filter((p) => !old(p));
+  }
+
   private context(req: PaymentRequest, now: number): RuleContext {
     return {
       req,
@@ -246,7 +258,10 @@ export class PolicyEvaluator {
         .filter((p) => p.token === t && (p.pending || p.ts > cutoff))
         // "session" means this process's run, not all of recorded history.
         .filter((p) => window !== "session" || !p.hydrated)
-        .reduce((sum, p) => sum + p.amount, 0n)
+        .reduce(
+          (sum, p) => sum + p.amount,
+          window === "session" ? (this.sessionSpend.get(t) ?? 0n) : 0n,
+        )
     );
   }
 }

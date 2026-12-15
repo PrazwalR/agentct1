@@ -23,6 +23,17 @@
     "@agentctl/core": "workspace:*"
   },
   "devDependencies": {
-    "viem": "^2.53.1"
+    "viem": "^2.58.15"
+  },
+  "engines": {
+    "node": ">=22.13"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/PrazwalR/agentct1.git",
+    "directory": "packages/server"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }

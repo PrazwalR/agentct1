@@ -34,11 +34,11 @@ export interface LeafContext {
   operator: Address;
 }
 
-const ZERO_ROOT = `0x${"0".repeat(64)}` as Hex;
+/** The root of an empty batch, and an operator's head before their first commit. */
+export const ZERO_ROOT = `0x${"0".repeat(64)}` as Hex;
 
-function verdictToNum(v: Verdict): number {
-  return { allow: 0, escalate: 1, block: 2 }[v];
-}
+/** Verdicts as the contract numbers them. */
+export const VERDICT_CODE: Record<Verdict, number> = { allow: 0, escalate: 1, block: 2 };
 
 export function entryToLeaf(e: AuditEntry, ctx: LeafContext): LeafTuple {
   return [
@@ -48,7 +48,7 @@ export function entryToLeaf(e: AuditEntry, ctx: LeafContext): LeafTuple {
     e.agentId,
     BigInt(e.timestamp),
     e.request.recipient,
-    verdictToNum(e.decision.verdict),
+    VERDICT_CODE[e.decision.verdict],
     e.entryHash,
   ];
 }

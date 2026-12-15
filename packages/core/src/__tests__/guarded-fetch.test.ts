@@ -8,7 +8,7 @@ import {
   encodePaymentResponseHeader,
   decodePaymentSignatureHeader,
 } from "@x402/core/http";
-import { createGuard } from "../index.js";
+import { type AuditLogger, createGuard } from "../index.js";
 import { ViemAdapter } from "../adapters/viem.js";
 import type { Policy } from "../types.js";
 

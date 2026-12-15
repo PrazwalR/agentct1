@@ -90,8 +90,6 @@ export const AUDIT_ANCHOR_ABI = [
   },
 ] as const;
 
-export const ZERO_ROOT = `0x${"0".repeat(64)}` as Hex;
-
 export interface AnchorClientConfig {
   chain: string;
   contractAddress: Address;

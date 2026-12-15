@@ -6,8 +6,9 @@ export type { ClientSvmSigner };
 /**
  * Register the x402 Solana (SVM) "exact" scheme on a client for a Solana network.
  * The signer is a @solana/kit TransactionSigner the consumer builds from their
- * Solana keypair — agentctl never holds it. The guard's policy/behavioral/intent/
- * audit layers are chain-agnostic and apply to Solana payments unchanged.
+ * Solana keypair — agentctl never holds it. Policy, behavioral and intent checks and the
+ * log apply as for EVM payments. Anchoring does not: the contract's leaf holds an EVM
+ * recipient, so Solana entries stay in the log but out of the on-chain batches.
  */
 export function registerSvmScheme(
   client: x402Client,

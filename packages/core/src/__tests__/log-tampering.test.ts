@@ -92,7 +92,7 @@ describe("an altered audit log blocks payments", () => {
       "entry moved out of today",
       true,
       `UPDATE audit_entries SET timestamp = timestamp - ${3 * DAY}`,
-      /deleted or moved/,
+      /was edited/,
     ],
     [
       "entry timestamp nudged",

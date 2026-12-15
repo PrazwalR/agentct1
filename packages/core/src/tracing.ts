@@ -1,3 +1,4 @@
+import { errorText } from "./errors.js";
 import { type Span, SpanStatusCode, trace } from "@opentelemetry/api";
 import type { PaymentRequest, PolicyDecision } from "./types.js";
 
@@ -29,7 +30,7 @@ export async function withSpan<T>(
     } catch (err) {
       span.setStatus({
         code: SpanStatusCode.ERROR,
-        message: err instanceof Error ? err.message : String(err),
+        message: errorText(err),
       });
       throw err;
     } finally {

@@ -25,10 +25,7 @@ export { assertAuthorizationMatches, AuthorizationMismatchError } from "./inspec
 export { intentStore, headerValue, requirementsToPaymentRequest } from "./interceptor.js";
 export type { IntentStore, GuardedFetchOptions } from "./interceptor.js";
 
-/**
- * Convenience wrapper matching the guide's API: build a guarded fetch from a guard.
- * Equivalent to `guard.guardedFetch(opts)`.
- */
+/** Equivalent to `guard.guardedFetch(opts)`. */
 export function createGuardedFetch(
   guard: AgentGuard,
   opts?: GuardedFetchOptions,

@@ -1,7 +1,7 @@
 import type { Address } from "viem";
 import type { AgentGuard, ExecuteResult } from "./index.js";
 import type { PaymentRequest, PolicyDecision } from "./types.js";
-import { getChain, usdToTokenUnits } from "./constants.js";
+import { getChain, hasSixDecimals, usdToTokenUnits } from "./constants.js";
 
 export interface PaymentToolInput {
   /** Natural-language reason for this payment (the declared intent). */
@@ -22,6 +22,11 @@ export function toPaymentRequest(input: PaymentToolInput, agentId: string): Paym
   const cfg = getChain(chain);
   const token =
     !input.token || input.token.toUpperCase() === "USDC" ? cfg.usdc : (input.token as Address);
+  if (typeof input.amount !== "bigint" && !hasSixDecimals(token)) {
+    throw new Error(
+      `the decimals of ${token} are not known; pass the amount in token units (bigint)`,
+    );
+  }
   const amount = typeof input.amount === "bigint" ? input.amount : usdToTokenUnits(input.amount);
   return {
     intent: input.intent ?? input.reason ?? "tool payment",

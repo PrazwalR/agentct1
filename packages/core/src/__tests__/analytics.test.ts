@@ -63,6 +63,16 @@ describe("report", () => {
     expect(r.escalateRate).toBeCloseTo(0.2);
   });
 
+  it("keeps the same recipient's tokens apart", () => {
+    const other = mk(9, "3", A, "allow", true);
+    other.request = { ...other.request, token: B };
+    const rows = report([mk(0, "1", A, "allow", true), other]).topCounterparties;
+    expect(rows.map((c) => [c.token, c.totalSpend])).toEqual([
+      [B, "3000000"],
+      [USDC.toLowerCase(), "1000000"],
+    ]);
+  });
+
   it("handles an empty log", () => {
     const r = report([]);
     expect(r.total).toBe(0);

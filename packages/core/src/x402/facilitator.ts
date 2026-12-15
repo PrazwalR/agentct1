@@ -7,9 +7,7 @@ type Settle = HTTPFacilitatorClient["settle"];
  * Tries an ordered list of facilitators, falling over to the next one when a
  * call THROWS (network/HTTP error). It does NOT fail over on a returned
  * `{ success: false }`: that is a definitive settlement result, and retrying a
- * payment the primary may already have settled risks a double-spend. The
- * facilitator is a single point of failure (guide pitfall #2) — this removes it
- * for the programmatic settle path.
+ * payment the primary may already have settled risks a double-spend.
  *
  * A thrown settle() is ambiguous: that facilitator may have submitted the payment
  * before failing. Retrying the same authorization is safe (its nonce is single-use),
@@ -33,7 +31,10 @@ export class FailoverFacilitatorClient {
     return this.tryAll((c) => c.verify(...args)) as ReturnType<Verify>;
   }
 
-  settle(...args: Parameters<Settle>): ReturnType<Settle> {
+  /** Settle, and say which facilitator's answer it is. */
+  async settle(
+    ...args: Parameters<Settle>
+  ): Promise<Awaited<ReturnType<Settle>> & { facilitator: string }> {
     let threw = false;
     return this.tryAll(async (c) => {
       const res = await c.settle(...args).catch((err: unknown) => {
@@ -45,8 +46,8 @@ export class FailoverFacilitatorClient {
           `settlement refused (${res.errorReason ?? "no reason"}) after another facilitator failed`,
         );
       }
-      return res;
-    }) as ReturnType<Settle>;
+      return { ...res, facilitator: c.url };
+    });
   }
 
   private async tryAll<R>(call: (c: HTTPFacilitatorClient) => Promise<R>): Promise<R> {

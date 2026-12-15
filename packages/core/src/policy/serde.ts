@@ -1,4 +1,5 @@
 import type { Policy } from "../types.js";
+import { parsePolicy } from "./schema.js";
 
 interface BigIntTag {
   __bigint: string;
@@ -17,9 +18,9 @@ export function policyToJSON(policy: Policy): string {
   );
 }
 
-/** Parse a Policy from JSON produced by policyToJSON. */
+/** Parse and validate a Policy from JSON produced by policyToJSON. */
 export function policyFromJSON(json: string): Policy {
-  return JSON.parse(json, (_key, value) =>
-    isBigIntTag(value) ? BigInt(value.__bigint) : value,
-  ) as Policy;
+  return parsePolicy(
+    JSON.parse(json, (_key, value) => (isBigIntTag(value) ? BigInt(value.__bigint) : value)),
+  );
 }

@@ -1,4 +1,4 @@
-import type { AuditEntry, Verdict } from "./types.js";
+import type { AuditEntry, PolicyDecision, Verdict } from "./types.js";
 
 export interface CircuitBreakerConfig {
   /** Sliding window (seconds) over which failures are counted. */
@@ -11,12 +11,23 @@ export interface CircuitBreakerConfig {
   maxAnomalies?: number;
   /** Auto-close after this long open. Omit/0 → stays open until reset() (manual). */
   cooldownSeconds?: number;
+  /**
+   * Unix ms of the last time a person reviewed this agent. Without a cooldown a trip
+   * outlives a restart, so reset() alone does not: it only reaches this process. Set
+   * this to have earlier trips ignored when history is replayed.
+   */
+  reviewedAt?: number;
 }
 
 interface BreakerEvent {
   ts: number;
   verdict: Verdict;
   anomaly: boolean;
+}
+
+/** Whether a decision was marked as unusual behaviour. */
+export function isAnomaly(decision: PolicyDecision): boolean {
+  return decision.checks.some((c) => !c.passed && c.id.startsWith("behavioral-"));
 }
 
 export type CircuitState = "open" | "closed";
@@ -32,7 +43,18 @@ export class CircuitBreaker {
   private events: BreakerEvent[] = [];
   private openedAt?: number;
 
-  constructor(private readonly cfg: CircuitBreakerConfig) {}
+  constructor(private readonly cfg: CircuitBreakerConfig) {
+    // NaN compares false with everything, which would switch the breaker off unnoticed.
+    const { windowSeconds, maxBlocks, maxEscalations, maxAnomalies, cooldownSeconds } = cfg;
+    if (!(windowSeconds > 0)) throw new RangeError("circuit breaker: windowSeconds must be > 0");
+    for (const [name, n] of Object.entries({ maxBlocks, maxEscalations, maxAnomalies })) {
+      if (n !== undefined && !(n >= 1))
+        throw new RangeError(`circuit breaker: ${name} must be >= 1`);
+    }
+    if (cooldownSeconds !== undefined && !(cooldownSeconds >= 0)) {
+      throw new RangeError("circuit breaker: cooldownSeconds must be >= 0");
+    }
+  }
 
   /** Whether the agent is currently frozen (auto-closes after cooldown if set). */
   isOpen(now = Date.now()): boolean {
@@ -62,19 +84,17 @@ export class CircuitBreaker {
   }
 
   /**
-   * Rebuild window state from recorded history. A restart must not silently
-   * un-freeze an agent that had already tripped, so entries inside the window are
-   * replayed through record() — which re-runs the trip check for free.
+   * Replay recorded decisions, each at its own time. A restart must not un-freeze an
+   * agent, so a trip long ago still counts unless it has cooled down or been reviewed.
    */
-  hydrate(entries: AuditEntry[], now = Date.now()): void {
-    const cutoff = now - this.cfg.windowSeconds * 1000;
-    const inWindow = entries
-      .filter((e) => e.timestamp > cutoff)
+  hydrate(entries: AuditEntry[]): void {
+    const since = this.cfg.reviewedAt ?? 0;
+    const ordered = entries
+      .filter((e) => e.timestamp > since)
       .sort((a, b) => a.timestamp - b.timestamp);
-    for (const e of inWindow) {
-      // Same anomaly predicate AgentGuard.runGuard uses when recording live.
-      const anomaly = e.decision.checks.some((c) => !c.passed && c.id.startsWith("behavioral-"));
-      this.record(e.decision.verdict, anomaly, e.timestamp);
+    for (const e of ordered) {
+      this.isOpen(e.timestamp); // closes it first if it had cooled down by then
+      this.record(e.decision.verdict, isAnomaly(e.decision), e.timestamp);
     }
   }
 
@@ -87,6 +107,10 @@ export class CircuitBreaker {
   /** Current window counts (for reporting / CLI). */
   counts(now = Date.now()): { blocks: number; escalations: number; anomalies: number } {
     this.prune(now);
+    return this.tally();
+  }
+
+  private tally(): { blocks: number; escalations: number; anomalies: number } {
     return {
       blocks: this.events.filter((e) => e.verdict === "block").length,
       escalations: this.events.filter((e) => e.verdict === "escalate").length,
@@ -100,11 +124,7 @@ export class CircuitBreaker {
   }
 
   private shouldTrip(): boolean {
-    const c = {
-      blocks: this.events.filter((e) => e.verdict === "block").length,
-      escalations: this.events.filter((e) => e.verdict === "escalate").length,
-      anomalies: this.events.filter((e) => e.anomaly).length,
-    };
+    const c = this.tally();
     return (
       (this.cfg.maxBlocks !== undefined && c.blocks >= this.cfg.maxBlocks) ||
       (this.cfg.maxEscalations !== undefined && c.escalations >= this.cfg.maxEscalations) ||

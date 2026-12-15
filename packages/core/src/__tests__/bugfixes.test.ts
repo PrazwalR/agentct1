@@ -119,10 +119,10 @@ describe("InFlightNonceTracker", () => {
     expect(t.size).toBe(1);
   });
 
-  it("regenerates when a supplied nonce is already in flight", () => {
+  it("refuses a supplied nonce that is already in flight", () => {
     const t = new InFlightNonceTracker();
     const n = t.reserve();
-    expect(t.reserve(n)).not.toBe(n);
+    expect(() => t.reserve(n)).toThrow(/already in flight/);
   });
 });
 

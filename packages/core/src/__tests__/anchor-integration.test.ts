@@ -1,11 +1,11 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 import { createPublicClient, http, type Address, type Hex } from "viem";
 import { foundry } from "viem/chains";
-import { AUDIT_ANCHOR_ABI, AuditAnchorClient, ZERO_ROOT } from "../audit/anchor.js";
-import { MerkleAuditBatch } from "../audit/merkle.js";
+import { AUDIT_ANCHOR_ABI, AuditAnchorClient } from "../audit/anchor.js";
+import { MerkleAuditBatch, ZERO_ROOT } from "../audit/merkle.js";
 import { hashEntry } from "../audit/logger.js";
 import type { AuditEntry } from "../types.js";
 import { CHAINS } from "../constants.js";
@@ -64,6 +64,19 @@ const enabled = haveFoundry();
 let anvil: ChildProcess | undefined;
 let contract: Address;
 
+function deploy(): Address {
+  const out = execFileSync(
+    "forge",
+    [
+      "create",
+      "src/AuditAnchor.sol:AuditAnchor",
+      ...["--rpc-url", RPC, "--private-key", KEY, "--broadcast", "--json"],
+    ],
+    { cwd: CONTRACTS_DIR, encoding: "utf8" },
+  );
+  return (JSON.parse(out) as { deployedTo: string }).deployedTo as Address;
+}
+
 async function waitForRpc(timeoutMs = 20_000): Promise<void> {
   const client = createPublicClient({ chain: foundry, transport: http(RPC) });
   const deadline = Date.now() + timeoutMs;
@@ -97,22 +110,7 @@ describe.skipIf(!enabled)("AuditAnchorClient against a live chain", () => {
     anvil = spawn("anvil", ["--port", "8546", "--silent"], { stdio: "ignore" });
     await waitForRpc();
 
-    // Compile and deploy AuditAnchor.
-    const out = execFileSync(
-      "forge",
-      [
-        "create",
-        "src/AuditAnchor.sol:AuditAnchor",
-        "--rpc-url",
-        RPC,
-        "--private-key",
-        KEY,
-        "--broadcast",
-        "--json",
-      ],
-      { cwd: CONTRACTS_DIR, encoding: "utf8" },
-    );
-    contract = (JSON.parse(out) as { deployedTo: string }).deployedTo as Address;
+    contract = deploy();
   }, 60_000);
 
   afterAll(() => {
@@ -364,6 +362,66 @@ describe.skipIf(!enabled)("AuditAnchorClient against a live chain", () => {
     await log.close();
   }, 30_000);
 
+  describe("a log and its own operator", () => {
+    const cfg = {
+      chain: CHAIN,
+      rpcUrl: RPC,
+      confirmationTag: "latest" as const,
+    };
+
+    /** A fresh contract, so earlier tests' commits are out of the way. */
+    async function open() {
+      const { AuditLogger } = await import("../audit/logger.js");
+      const { SqliteAuditStore } = await import("../audit/store.js");
+      const store = new SqliteAuditStore(":memory:");
+      const contractAddress = deploy();
+      const log = new AuditLogger(store, { ...cfg, contractAddress, committerKey: KEY });
+      const add = (i: number, over = {}) => {
+        const e = mkEntry(i);
+        return log.record({ ...e.request, ...over }, e.decision, { success: true });
+      };
+      const anchor = new AuditAnchorClient({ ...cfg, contractAddress, committerKey: KEY });
+      return { log, store, add, anchor };
+    }
+
+    it("adopts a commit that landed but was never recorded, and anchors only the rest", async () => {
+      const { log, store, add, anchor } = await open();
+      await add(1);
+      await add(2);
+      const died = vi.spyOn(store, "markBatched").mockRejectedValueOnce(new Error("killed"));
+      await expect(log.flush()).rejects.toThrow("killed");
+      died.mockRestore();
+      const late = await add(3);
+
+      expect(await log.flush()).toMatchObject({ batchIndex: 1, entryCount: 1 });
+      expect(await store.entriesInBatch(0)).toHaveLength(2);
+      expect((await log.getById(late.id))?.batchIndex).toBe(1);
+      expect(await anchor.getBatchCount(anchor.operatorAddress())).toBe(2);
+      await log.close();
+    }, 30_000);
+
+    it("anchors around payments the contract cannot represent", async () => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      const { log, add } = await open();
+      await add(1, { recipient: "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM" });
+      await add(2);
+      expect(await log.flush()).toMatchObject({ entryCount: 1 });
+      expect(await log.flush()).toBeUndefined();
+      expect(warn).toHaveBeenCalledTimes(1);
+      warn.mockRestore();
+      await log.close();
+    }, 30_000);
+
+    it("runs overlapping flushes one after the other", async () => {
+      const { log, add, anchor } = await open();
+      await add(1);
+      const both = await Promise.all([log.flush(), log.flush()]);
+      expect(both.filter(Boolean)).toHaveLength(1);
+      expect(await anchor.getBatchCount(anchor.operatorAddress())).toBe(1);
+      await log.close();
+    }, 30_000);
+  });
+
   it("anchors unattended on an interval, and stops when told to", async () => {
     const { AuditLogger } = await import("../audit/logger.js");
     const log = new AuditLogger(":memory:", {
@@ -413,7 +471,7 @@ describe.skipIf(!enabled)("AuditAnchorClient against a live chain", () => {
     const ev = AUDIT_ANCHOR_ABI.find((x) => x.type === "event" && x.name === "BatchCommitted");
     expect(ev).toBeDefined();
     // Both operator and batchIndex must stay indexed for log filtering to work.
-    const inputs = (ev as { inputs: Array<{ name: string; indexed?: boolean }> }).inputs;
+    const inputs = (ev as { inputs: ReadonlyArray<{ name: string; indexed?: boolean }> }).inputs;
     expect(inputs.find((i) => i.name === "batchIndex")?.indexed).toBe(true);
     expect(inputs.find((i) => i.name === "operator")?.indexed).toBe(true);
   });
