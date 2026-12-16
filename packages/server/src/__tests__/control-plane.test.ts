@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, it } from "vitest";
-import type { Server } from "node:http";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { type Server, request } from "node:http";
 import type { AddressInfo } from "node:net";
 import { parseUnits, type Address } from "viem";
 import { generatePrivateKey } from "viem/accounts";
@@ -19,7 +19,11 @@ const policy: Policy = {
 
 const openServers: Server[] = [];
 afterEach(() => {
-  for (const s of openServers) s.close();
+  for (const s of openServers) {
+    s.closeAllConnections();
+    s.close();
+  }
+  vi.restoreAllMocks();
   openServers.length = 0;
 });
 
@@ -28,6 +32,7 @@ async function boot(serveOpts: ServeOptions = {}) {
   const guard = await createGuard({
     wallet: new ViemAdapter({ privateKey: generatePrivateKey() }),
     policy,
+    auditStore: ":memory:",
     approvalQueue: queue,
     circuitBreaker: { windowSeconds: 60, maxBlocks: 2 },
   });
@@ -127,5 +132,96 @@ describe("control plane", () => {
     for (let i = 0; i < 10; i++) {
       expect((await fetch(`${base}/breaker`)).status).toBe(200);
     }
+  });
+
+  const payment = {
+    intent: "x",
+    amount: "1000000",
+    token: USDC,
+    recipient: A,
+    chain: "eip155:84532",
+  };
+  const evaluate = (base: string, body: unknown) =>
+    fetch(`${base}/evaluate`, {
+      method: "POST",
+      body: typeof body === "string" ? body : JSON.stringify(body),
+    });
+
+  it.each([
+    ["broken JSON", "{", 400],
+    ["no body", "", 400],
+    ["an array", "[]", 400],
+    ["a hex amount", { ...payment, amount: "0xff" }, 400],
+    ["a fractional amount", { ...payment, amount: 1.5 }, 400],
+    ["a missing amount", { ...payment, amount: undefined }, 400],
+    ["a numeric recipient", { ...payment, recipient: 5 }, 400],
+    ["a huge body", { ...payment, intent: "x".repeat(70_000) }, 413],
+  ])("rejects %s", async (_what, body, status) => {
+    const { base } = await boot();
+    expect((await evaluate(base, body)).status).toBe(status);
+  });
+
+  it("accepts a whole number and lets the guard judge the addresses", async () => {
+    const { base } = await boot();
+    const ok = await (await evaluate(base, { ...payment, amount: 5 })).json();
+    expect(ok).toMatchObject({ decision: { verdict: "allow" } });
+    const bad = await (await evaluate(base, { ...payment, recipient: "nonsense" })).json();
+    expect(bad).toMatchObject({ decision: { verdict: "block" } });
+  });
+
+  it("hides internal errors and reports the log as not ready", async () => {
+    const { guard, base } = await boot();
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    expect((await fetch(`${base}/ready`)).status).toBe(200);
+    vi.spyOn(guard.auditLog, "reservations").mockRejectedValue(new Error("secret path"));
+    expect((await fetch(`${base}/ready`)).status).toBe(503);
+    const res = await evaluate(base, payment);
+    expect(res.status).toBe(500);
+    expect(await res.text()).not.toContain("secret path");
+  });
+
+  it("sees what other processes spent before it answers", async () => {
+    const { guard, base } = await boot();
+    const refresh = vi.spyOn(guard, "refresh");
+    await evaluate(base, payment);
+    expect(refresh).toHaveBeenCalledTimes(1);
+  });
+
+  /** fetch() does not let a caller set Host. */
+  const statusWith = (base: string, headers: Record<string, string>) =>
+    new Promise<number | undefined>((resolve, reject) => {
+      const req = request(`${base}/approvals`, { headers }, (res) => {
+        res.resume();
+        resolve(res.statusCode);
+      });
+      req.on("error", reject).end();
+    });
+
+  it("keeps web pages out when there is no token", async () => {
+    const { base } = await boot();
+    expect(await statusWith(base, { origin: "https://evil.example" })).toBe(403);
+    expect(await statusWith(base, { origin: "null" })).toBe(403);
+    expect(await statusWith(base, { host: "evil.example:8787" })).toBe(403);
+    expect(await statusWith(base, { host: "127.evil.example" })).toBe(403);
+    expect(await statusWith(base, { host: "localhost:8787" })).toBe(200);
+    expect(await statusWith(base, { host: "[::1]:8787" })).toBe(200);
+  });
+
+  it("accepts any host name when there is a token", async () => {
+    const { base } = await boot({ token: "secret" });
+    const headers = { host: "agentctl.internal", authorization: "Bearer secret" };
+    expect(await statusWith(base, headers)).toBe(200);
+    expect(await statusWith(base, { ...headers, authorization: "Bearer secre" })).toBe(401);
+  });
+
+  it("refuses to listen beyond this machine without a token", async () => {
+    await expect(boot({ host: "0.0.0.0" })).rejects.toThrow(/without a token/);
+    await expect(boot({ host: "::" })).rejects.toThrow(/without a token/);
+    await expect(boot({ host: "0.0.0.0", token: "secret" })).resolves.toBeDefined();
+  });
+
+  it("reports a port that is taken", async () => {
+    const { base } = await boot();
+    await expect(boot({ port: Number(new URL(base).port) })).rejects.toThrow(/EADDRINUSE/);
   });
 });
