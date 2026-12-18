@@ -131,6 +131,10 @@ pub fn ecrecover(digest: &[u8; 32], sig: &[u8; 65]) -> Option<[u8; 20]> {
     let v = sig[64];
     let recid = RecoveryId::from_byte(if v >= 27 { v - 27 } else { v })?;
     let signature = Signature::from_slice(&sig[..64]).ok()?;
+    // Tokens reject the second, mirrored form of a signature, so it authorizes nothing.
+    if recid.is_x_reduced() || signature.normalize_s().is_some() {
+        return None;
+    }
     let vk = VerifyingKey::recover_from_prehash(digest, &signature, recid).ok()?;
     let encoded = vk.to_encoded_point(false);
     let bytes = encoded.as_bytes(); // 0x04 || X(32) || Y(32)

@@ -1,29 +1,23 @@
 # syntax=docker/dockerfile:1
-# Builds the agentctl-engine Rust sidecar (behavioral scoring + EIP-712
-# signature inspection over HTTP). NOT build-verified in this environment (no
-# Docker daemon available at authoring time) — verify with `docker build`
-# before relying on it. Build from the repo root:
+# The agentctl-engine sidecar (behavioral scoring + EIP-712 signature inspection).
+# From the repository root:
+#
 #   docker build -f crates/agentctl-engine/Dockerfile -t agentctl-engine .
+#   docker run -p 127.0.0.1:8088:8088 -e AGENTCTL_ENGINE_TOKEN=... agentctl-engine
+#
+# The token is required: inside a container the service has to listen on every interface.
 
-FROM rust:1.82-slim-bookworm AS build
+FROM rust:1.97-slim-bookworm AS build
 WORKDIR /app
-RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev \
- && rm -rf /var/lib/apt/lists/*
 COPY crates/agentctl-engine/Cargo.toml crates/agentctl-engine/Cargo.lock ./
 COPY crates/agentctl-engine/src src
-RUN cargo build --release
+RUN cargo build --release --locked
 
 FROM debian:bookworm-slim AS runtime
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
- && rm -rf /var/lib/apt/lists/* \
- && useradd --system --uid 1001 agentctl
+RUN useradd --system --uid 1001 agentctl
 COPY --from=build /app/target/release/agentctl-engine /usr/local/bin/agentctl-engine
 USER agentctl
 
 EXPOSE 8088
-# Defaults to loopback-only (see main.rs) — set AGENTCTL_ENGINE_HOST=0.0.0.0 to
-# accept connections from outside the container, and AGENTCTL_ENGINE_TOKEN to
-# require Authorization: Bearer <token> on /score and /inspect/*.
 ENV AGENTCTL_ENGINE_HOST=0.0.0.0
-ENV AGENTCTL_ENGINE_PORT=8088
 ENTRYPOINT ["/usr/local/bin/agentctl-engine"]
