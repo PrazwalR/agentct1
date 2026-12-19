@@ -5,55 +5,100 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# Actions are pinned to commits: a tag can be moved to different code. Dependabot
+# updates the commit and the comment together.
 jobs:
   node:
-    name: TypeScript (typecheck, build, test)
+    name: TypeScript (build, lint, test)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-retries 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           cache: pnpm
+      # The anchoring tests run against a local chain. Same version as the contracts job.
+      - uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1
+        with:
+          version: v1.5.1
       - run: pnpm install --frozen-lockfile
-      # Build first: @agentctl/server and @agentctl/cli import @agentctl/core, whose
-      # package.json resolves types/main to ./dist. In a clean checkout that dir doesn't
-      # exist until build runs, so typecheck must come after. pnpm -r build respects
-      # workspace topological order (core before server/cli).
+      # Build first: server and cli import core, whose types and code are in ./dist.
       - run: pnpm -r build
       - run: pnpm -r typecheck
+      - run: pnpm lint
+      - run: pnpm format:check
       - run: pnpm -r test
+        env:
+          TEST_POSTGRES_URL: postgres://postgres@localhost:5432/postgres
+      - run: pnpm audit --prod --audit-level high
 
   rust:
-    name: Rust sidecar (build, test)
+    name: Rust sidecar (lint, test)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: crates/agentctl-engine
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: crates/agentctl-engine
-      - run: cargo build --manifest-path crates/agentctl-engine/Cargo.toml --all-targets
-      - run: cargo test --manifest-path crates/agentctl-engine/Cargo.toml
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
+  containers:
+    name: Containers (build, start)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: docker build -f Dockerfile.server -t agentctl .
+      - run: docker build -f crates/agentctl-engine/Dockerfile -t agentctl-engine .
+      - name: Both answer, and refuse to start without a token
+        run: |
+          echo '{"agentId":"a","rules":[],"anomalyThreshold":0.9,"anomalyAction":"escalate"}' > policy.json
+          ! docker run --rm -v "$PWD/policy.json:/config/policy.json:ro" agentctl
+          ! docker run --rm agentctl-engine
+          docker run -d -p 8787:8787 -e AGENTCTL_TOKEN=t -v "$PWD/policy.json:/config/policy.json:ro" agentctl
+          docker run -d -p 8088:8088 -e AGENTCTL_ENGINE_TOKEN=t agentctl-engine
+          curl -fsS --retry 15 --retry-delay 1 --retry-all-errors http://127.0.0.1:8787/ready
+          curl -fsS --retry 15 --retry-delay 1 --retry-all-errors http://127.0.0.1:8088/health
 
   contracts:
     name: Solidity (Foundry)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # Pinned: gas figures differ between Foundry versions, so an unpinned toolchain
       # fails the snapshot check below with no change here. To upgrade, bump this and
       # regenerate contracts/.gas-snapshot with the same version.
-      - uses: foundry-rs/foundry-toolchain@v1
+      - uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1
         with:
           version: v1.5.1
-      # contracts/lib is gitignored (forge-std isn't a submodule here — see
-      # contracts/ setup notes); fetch it fresh rather than assume it's present.
+      # contracts/lib is gitignored, so forge-std is fetched here.
       - run: git clone --depth 1 --branch v1.16.2 https://github.com/foundry-rs/forge-std contracts/lib/forge-std
       - run: forge test --root contracts -vvv
       # Fail the build on an unexplained gas regression rather than letting it drift.
@@ -64,10 +109,11 @@ jobs:
   slither:
     name: Solidity (static analysis)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: git clone --depth 1 --branch v1.16.2 https://github.com/foundry-rs/forge-std contracts/lib/forge-std
-      - uses: crytic/slither-action@v0.4.0
+      - uses: crytic/slither-action@f197989dea5b53e986d0f88c60a034ddd77ec9a8 # v0.4.0
         with:
           target: contracts
           slither-args: --exclude-dependencies
@@ -76,18 +122,18 @@ jobs:
   python:
     name: Python bindings (bridges to the built CLI)
     runs-on: ubuntu-latest
-    needs: node
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           cache: pnpm
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
       - run: pnpm install --frozen-lockfile
       - run: pnpm -r build
-      - run: pip install pytest
-      - run: PYTHONPATH=packages/python python3 -m pytest packages/python/tests -q
+      - run: pip install -e "packages/python[dev,langchain]"
+      - run: python3 -m pytest packages/python/tests -q -n 4

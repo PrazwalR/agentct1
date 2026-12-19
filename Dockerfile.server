@@ -1,8 +1,11 @@
 # syntax=docker/dockerfile:1
-# Builds the agentctl HTTP control plane (`agentctl serve`, @agentctl/server +
-# @agentctl/cli + @agentctl/core). NOT build-verified in this environment (no
-# Docker daemon available at authoring time) — verify with `docker build` before
-# relying on it.
+# The agentctl HTTP control plane (`agentctl serve`).
+#
+#   docker build -f Dockerfile.server -t agentctl .
+#   docker run -p 127.0.0.1:8787:8787 -e AGENTCTL_TOKEN=... \
+#     -v "$PWD/policy.json:/config/policy.json:ro" -v agentctl-data:/data agentctl
+#
+# The token is required: inside a container the server has to listen on every interface.
 
 FROM node:22-slim AS base
 RUN corepack enable
@@ -20,9 +23,7 @@ COPY tsconfig.base.json ./
 COPY packages/core packages/core
 COPY packages/server packages/server
 COPY packages/cli packages/cli
-RUN pnpm --filter @agentctl/core build \
- && pnpm --filter @agentctl/server build \
- && pnpm --filter @agentctl/cli build
+RUN pnpm -r build
 
 FROM base AS runtime
 ENV NODE_ENV=production
@@ -34,12 +35,17 @@ COPY --from=build /app/packages/server/dist packages/server/dist
 COPY --from=build /app/packages/cli/package.json packages/cli/package.json
 COPY --from=build /app/packages/cli/dist packages/cli/dist
 RUN pnpm install --prod --frozen-lockfile \
- && addgroup --system --gid 1001 agentctl \
- && adduser --system --uid 1001 --gid 1001 agentctl
+ && groupadd --system --gid 1001 agentctl \
+ && useradd --system --uid 1001 --gid 1001 agentctl \
+ && install -d -o agentctl -g agentctl -m 700 /data
 USER agentctl
 
+# The audit log. Without a volume here, spending limits reset with the container.
+ENV AUDIT_DB_PATH=/data/agentctl.sqlite
+VOLUME /data
+
 EXPOSE 8787
-# Mount a policy file at /config/policy.json (see README's `agentctl policy create`).
-# Set AGENTCTL_TOKEN and pass --token "$AGENTCTL_TOKEN" to run authenticated.
+HEALTHCHECK --interval=30s --timeout=5s CMD ["node", "-e", \
+  "fetch('http://127.0.0.1:8787/ready').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
 ENTRYPOINT ["node", "packages/cli/dist/cli.js", "serve", "--host", "0.0.0.0"]
 CMD ["--policy", "/config/policy.json"]

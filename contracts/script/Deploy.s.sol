@@ -18,7 +18,9 @@ import {AuditAnchor} from "../src/AuditAnchor.sol";
  */
 contract Deploy is Script {
     function run() external returns (AuditAnchor anchor) {
-        uint256 pk = vm.envOr("ANCHOR_DEPLOYER_KEY", vm.envUint("ANCHOR_COMMITTER_KEY"));
+        uint256 pk = vm.envExists("ANCHOR_DEPLOYER_KEY")
+            ? vm.envUint("ANCHOR_DEPLOYER_KEY")
+            : vm.envUint("ANCHOR_COMMITTER_KEY");
         vm.startBroadcast(pk);
         anchor = new AuditAnchor();
         vm.stopBroadcast();
