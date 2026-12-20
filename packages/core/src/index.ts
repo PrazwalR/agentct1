@@ -402,10 +402,17 @@ export class AgentGuard {
     // Unconfirmed settlements count for the same reason. Neither kind makes its
     // recipient a known counterparty.
     const unconfirmed = intact.filter((e) => e.settlement?.unconfirmed);
+    const spent = new Set([...settled, ...unconfirmed, ...tampered]);
+    const own = this.evaluator.closeReported(
+      new Map(
+        [...intact, ...tampered].map((e) => [e.id, { spent: spent.has(e), at: e.timestamp }]),
+      ),
+    );
     this.evaluator.hydrate(settled, [...unconfirmed, ...tampered]);
     // An edited row must not bind a payee to a resource either.
     this.resources.hydrate(settled);
-    this.breaker?.hydrate(intact);
+    // The breaker heard about our own payments when they were decided.
+    this.breaker?.hydrate(intact.filter((e) => !own.has(e.id)));
     return { intact, tampered, settled };
   }
 
@@ -622,7 +629,10 @@ export class AgentGuard {
       return approval === true;
     };
     const { decision, reservation } = await this.runGuard(req, ask, id);
-    if (reservation && approval !== false) return { decision, id: reservation.id };
+    if (reservation && approval !== false) {
+      reservation.handOver();
+      return { decision, id: reservation.id };
+    }
     // Refused, or a person said no to something that has since become allowable.
     if (reservation) await this.finalize({ req, decision, reservation });
     else if (!undecided) await this.recordRefusal(req, decision);
@@ -684,6 +694,7 @@ export class AgentGuard {
     onEscalation = this.onEscalation,
     id: string = randomUUID(),
   ): Promise<Admission> {
+    await this.refreshIfOverLimit(req);
     const decision = await this.evaluate(req);
     // An allowed payment reserves before the breaker hears about it, so that losing
     // the race for the last of the budget is recorded as the block it is.
@@ -699,6 +710,22 @@ export class AgentGuard {
     const late = await this.reserve(req, decision, id);
     if (!late.reservation) this.breaker?.record("block", false);
     return late;
+  }
+
+  /**
+   * Read the log again before refusing a payment over a limit: another process may have
+   * given budget back since. One within the limits needs no look here, because reserve()
+   * takes one under the lock.
+   */
+  private async refreshIfOverLimit(req: PaymentRequest): Promise<void> {
+    if (!this.shareBudget || validateRequest(req, this.agentId)) return;
+    const { checks } = await this.evaluator.evaluate(req);
+    if (!checks.some((c) => !c.passed && /^(spend-cap|rate-limit)/.test(c.id))) return;
+    try {
+      await this.refresh();
+    } catch (err) {
+      console.warn(`agentctl: refusing on what was last known: ${errorText(err)}`);
+    }
   }
 
   /** Ask for approval. No handler, or one that fails, means no. */

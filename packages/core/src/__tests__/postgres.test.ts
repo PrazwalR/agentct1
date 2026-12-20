@@ -90,7 +90,9 @@ describe.skipIf(!url)("postgres audit store (real server)", () => {
     expect(results.filter((r) => r.id)).toHaveLength(3);
     const id = results.find((r) => r.id)!.id!;
     await guards[0]!.auditLog.resolveReservation(id);
-    expect((await guards[1]!.reservePayment(pay("5"))).id).toBeDefined();
+    // Winner or loser of the race, each guard sees that there is room for exactly one.
+    const second = await Promise.all(guards.map((g) => g.reservePayment(pay("5"))));
+    expect(second.filter((r) => r.id)).toHaveLength(1);
   });
 
   it("blocks when a row is altered behind its back", async () => {

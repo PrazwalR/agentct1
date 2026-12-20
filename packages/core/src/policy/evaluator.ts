@@ -34,11 +34,13 @@ interface SpendRecord {
   hydrated?: boolean;
   /** Reserved for a payment still in flight; counts in every window until resolved. */
   pending?: boolean;
+  /** Someone else makes this payment; the audit log will say how it ended. */
+  handedOver?: boolean;
 }
 
 /**
- * Budget held for one approved payment while it is in flight. Exactly one of the
- * three outcomes applies; calls after the first are ignored.
+ * Budget held for one approved payment while it is in flight. Exactly one of these
+ * applies; calls after the first are ignored.
  */
 export interface Reservation {
   readonly id: string;
@@ -48,6 +50,8 @@ export interface Reservation {
   hold(): void;
   /** No signed authorization left this process: give the budget back. */
   release(): void;
+  /** The caller pays, and reports to the audit log. Spent until that says otherwise. */
+  handOver(): void;
 }
 
 export type ReserveResult =
@@ -157,6 +161,7 @@ export class PolicyEvaluator {
         commit: resolve(() => this.seen.add(req.recipient.toLowerCase())),
         hold: resolve(() => {}),
         release: resolve(() => this.payments.splice(this.payments.indexOf(record), 1)),
+        handOver: resolve(() => (record.handedOver = true)),
       },
     };
   }
@@ -207,6 +212,23 @@ export class PolicyEvaluator {
       }
     }
     this.payments.sort((a, b) => a.ts - b.ts);
+  }
+
+  /**
+   * Apply outcomes from the audit log to payments whose budget was handed over. Returns
+   * the ids of those it closed.
+   */
+  closeReported(outcomes: ReadonlyMap<string, { spent: boolean; at: number }>): Set<string> {
+    const closed = new Set<string>();
+    this.payments = this.payments.filter((p) => {
+      const outcome = p.handedOver ? outcomes.get(p.id) : undefined;
+      if (!outcome) return true;
+      closed.add(p.id);
+      p.handedOver = false;
+      p.ts = outcome.at;
+      return outcome.spent;
+    });
+    return closed;
   }
 
   /**
