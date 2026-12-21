@@ -2,6 +2,7 @@
   "name": "@agentctl/server",
   "version": "0.1.0",
   "description": "agentctl HTTP control plane — evaluate, approvals, circuit breaker, report over HTTP",
+  "license": "MIT",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

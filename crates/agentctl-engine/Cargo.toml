@@ -2,6 +2,7 @@
 name = "agentctl-engine"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 rust-version = "1.90"
 description = "agentctl optional Rust hot-path sidecar: behavioral scoring + signature inspection"
 

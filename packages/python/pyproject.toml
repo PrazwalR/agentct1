@@ -3,6 +3,7 @@ name = "agentctl"
 version = "0.1.0"
 description = "Python bindings for agentctl — policy & observability for autonomous AI agent payments"
 readme = "README.md"
+license = "MIT"
 requires-python = ">=3.9"
 dependencies = []
 
