@@ -65,7 +65,12 @@ packages/cli     @agentctl/cli    — the agentctl command (check/simulate/repor
 packages/python  agentctl         — thin Python bindings + LangChain middleware
 crates/          agentctl-engine  — optional Rust hot-path sidecar (HTTP)
 contracts        Foundry project  — AuditAnchor.sol
+skills/          x402-payment-guard — agent skill, one Python file with no dependencies
 ```
+
+The [payment guard skill](skills/x402-payment-guard/SKILL.md) is a **separate, smaller
+implementation** of the spending rules for agents that cannot install packages. It does not share a
+log or a policy file with the engine, and has no behavioral or intent checks and no on-chain anchor.
 
 The Rust sidecar is a **standalone service** for operators screening high payment volume:
 `POST /score` (Isolation Forest) and `POST /inspect/{eip3009,permit2}` (EIP-712 digest +
