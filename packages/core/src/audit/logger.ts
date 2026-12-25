@@ -3,7 +3,12 @@ import { randomUUID } from "node:crypto";
 import type { AuditEntry, PaymentRequest, PolicyDecision, Settlement } from "../types.js";
 import { MerkleAuditBatch, type LeafContext } from "./merkle.js";
 import { AuditAnchorClient, type LeafFields } from "./anchor.js";
-import { type AuditStore, SqliteAuditStore } from "./store.js";
+import {
+  type AuditStore,
+  type PaymentReservation,
+  type SpendState,
+  SqliteAuditStore,
+} from "./store.js";
 import { PostgresAuditStore } from "./postgres-store.js";
 
 export interface AnchorConfig {
@@ -54,6 +59,9 @@ export function hashEntry(
           txHash: settlement.txHash?.toLowerCase() ?? null,
           nonce: settlement.nonce?.toLowerCase() ?? null,
           facilitator: settlement.facilitator ?? null,
+          // Added only when set, so hashes of entries written before this field
+          // existed (including anchored ones) are unchanged.
+          ...(settlement.unconfirmed ? { unconfirmed: true } : {}),
         }
       : null,
   });
@@ -147,9 +155,11 @@ export class AuditLogger {
     req: PaymentRequest,
     decision: PolicyDecision,
     settlement?: Settlement,
+    /** The reservation this entry resolves, if the payment held one. */
+    id: string = randomUUID(),
   ): Promise<AuditEntry> {
     const entry: AuditEntry = {
-      id: randomUUID(),
+      id,
       timestamp: Date.now(),
       agentId: req.agentId,
       request: req,
@@ -159,6 +169,36 @@ export class AuditLogger {
     };
     await this.store.insert(entry);
     return entry;
+  }
+
+  /** Whether the store can hold budget across processes. */
+  get sharesReservations(): boolean {
+    return this.store.reserve !== undefined && this.store.reservations !== undefined;
+  }
+
+  /** See {@link AuditStore.reserve}. */
+  async reserve(
+    reservation: PaymentReservation,
+    sinceMs: number,
+    admit: (state: SpendState) => boolean,
+  ): Promise<boolean> {
+    if (!this.store.reserve) throw new Error("this audit store cannot hold reservations");
+    return this.store.reserve(reservation, sinceMs, admit);
+  }
+
+  /** Payments approved but not resolved: in flight, or left by a process that died. */
+  async reservations(agentId?: string): Promise<PaymentReservation[]> {
+    return (await this.store.reservations?.(agentId)) ?? [];
+  }
+
+  /**
+   * Record the outcome of a payment reserved by another process (or an earlier run).
+   * No settlement means it was never sent, which gives the budget back.
+   */
+  async resolveReservation(id: string, settlement?: Settlement): Promise<AuditEntry> {
+    const held = (await this.reservations()).find((r) => r.id === id);
+    if (!held) throw new Error(`no open reservation ${id} (unknown, or already reported)`);
+    return this.record(held.request, held.decision, settlement, id);
   }
 
   list(opts: { agentId?: string } = {}): Promise<AuditEntry[]> {

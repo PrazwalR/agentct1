@@ -1,15 +1,22 @@
-import type { Pool as PgPool } from "pg";
+import type { Pool as PgPool, PoolClient } from "pg";
 import type { AuditEntry } from "../types.js";
 import {
   type AuditRow,
   type AuditStore,
+  type PaymentReservation,
+  type ReservationRow,
+  type SpendState,
   type StoredEntry,
   batchIndexOf,
   rowToEntry,
+  rowToReservation,
   serializeRequest,
 } from "./store.js";
 
+// Sent as one simple query, so it runs as one transaction and the lock covers all of
+// it. IF NOT EXISTS alone is not safe when several processes start at the same time.
 const PG_SCHEMA = `
+SELECT pg_advisory_xact_lock(hashtext('agentctl:schema'));
 CREATE TABLE IF NOT EXISTS audit_entries (
   seq           BIGSERIAL,
   id            TEXT PRIMARY KEY,
@@ -26,6 +33,13 @@ ALTER TABLE audit_entries ADD COLUMN IF NOT EXISTS batch_root TEXT;
 CREATE INDEX IF NOT EXISTS idx_audit_agent ON audit_entries(agent_id);
 CREATE INDEX IF NOT EXISTS idx_audit_batch ON audit_entries(batch_index);
 CREATE INDEX IF NOT EXISTS idx_audit_agent_ts ON audit_entries(agent_id, timestamp);
+CREATE TABLE IF NOT EXISTS payment_reservations (
+  id            TEXT PRIMARY KEY,
+  timestamp     BIGINT NOT NULL,
+  agent_id      TEXT NOT NULL,
+  request_json  TEXT NOT NULL,
+  decision_json TEXT NOT NULL
+);
 `;
 
 /**
@@ -63,9 +77,72 @@ export class PostgresAuditStore implements AuditStore {
     return this.pool!;
   }
 
+  /** Run `fn` in a transaction on one connection, rolling back if it throws. */
+  private async tx<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
+    const client = await (await this.ready()).connect();
+    try {
+      await client.query("BEGIN");
+      const out = await fn(client);
+      await client.query("COMMIT");
+      return out;
+    } catch (err) {
+      await client.query("ROLLBACK");
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
   async insert(entry: AuditEntry): Promise<void> {
+    await this.tx(async (client) => {
+      await this.insertRow(client, entry);
+      await client.query("DELETE FROM payment_reservations WHERE id = $1", [entry.id]);
+    });
+  }
+
+  async reserve(
+    r: PaymentReservation,
+    sinceMs: number,
+    admit: (state: SpendState) => boolean,
+  ): Promise<boolean> {
+    return this.tx(async (client) => {
+      // One reservation at a time per agent, across all connections. Held until the
+      // transaction ends; the reads below then see everything committed before it.
+      await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [r.agentId]);
+      const entries = await client.query(
+        "SELECT * FROM audit_entries WHERE agent_id = $1 AND timestamp >= $2 ORDER BY timestamp, seq",
+        [r.agentId, sinceMs],
+      );
+      const held = await client.query("SELECT * FROM payment_reservations WHERE agent_id = $1", [
+        r.agentId,
+      ]);
+      const ok = admit({
+        entries: (entries.rows as AuditRow[]).map(rowToEntry),
+        reservations: (held.rows as ReservationRow[]).map(rowToReservation),
+      });
+      if (!ok) return false;
+      await client.query(
+        `INSERT INTO payment_reservations (id, timestamp, agent_id, request_json, decision_json)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [r.id, r.timestamp, r.agentId, serializeRequest(r.request), JSON.stringify(r.decision)],
+      );
+      return true;
+    });
+  }
+
+  async reservations(agentId?: string): Promise<PaymentReservation[]> {
     const pool = await this.ready();
-    await pool.query(
+    const res = agentId
+      ? await pool.query(
+          "SELECT * FROM payment_reservations WHERE agent_id = $1 ORDER BY timestamp",
+          [agentId],
+        )
+      : await pool.query("SELECT * FROM payment_reservations ORDER BY timestamp");
+    return (res.rows as ReservationRow[]).map(rowToReservation);
+  }
+
+  private async insertRow(client: PoolClient, entry: AuditEntry): Promise<void> {
+    await client.query(
       `INSERT INTO audit_entries
        (id, timestamp, agent_id, request_json, decision_json, settlement_json, entry_hash, batch_index)
        VALUES ($1, $2, $3, $4, $5, $6, $7, NULL)`,

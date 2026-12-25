@@ -28,9 +28,9 @@ def _cli_path() -> str:
     return str(here.parents[3] / "packages" / "cli" / "dist" / "cli.js")
 
 
-def evaluate_via_bridge(policy: dict, request: dict) -> dict:
-    """Run the TS engine's evaluate() for one payment, returning the decision dict."""
-    payload = json.dumps({"policy": policy, "request": request})
+def call_bridge(message: dict) -> dict:
+    """Send one message to the TS engine and return its JSON reply."""
+    payload = json.dumps(message)
     proc = subprocess.run(
         [_node_bin(), _cli_path(), "eval"],
         input=payload,
@@ -42,14 +42,14 @@ def evaluate_via_bridge(policy: dict, request: dict) -> dict:
     return json.loads(proc.stdout.strip())
 
 
-async def evaluate_via_bridge_async(policy: dict, request: dict) -> dict:
+async def call_bridge_async(message: dict) -> dict:
     """Async variant.
 
     The bridge shells out to Node, which takes tens of milliseconds. Doing that with
     blocking `subprocess.run` inside an async agent stalls the whole event loop, so
     the async path gets a real async subprocess rather than a sync call in a wrapper.
     """
-    payload = json.dumps({"policy": policy, "request": request})
+    payload = json.dumps(message)
     proc = await asyncio.create_subprocess_exec(
         _node_bin(),
         _cli_path(),

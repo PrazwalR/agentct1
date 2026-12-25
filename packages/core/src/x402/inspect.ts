@@ -1,4 +1,5 @@
 import { isEIP3009Payload, isPermit2Payload, type ExactEvmPayloadV2 } from "@x402/evm";
+import type { Hex } from "viem";
 import type { PaymentRequest } from "../types.js";
 
 /**
@@ -57,4 +58,10 @@ export function assertAuthorizationMatches(
   }
 
   if (mismatches.length > 0) throw new AuthorizationMismatchError(mismatches);
+}
+
+/** The EIP-3009 nonce of a signed payload, if it is one. */
+export function authorizationNonce(payload: Record<string, unknown>): Hex | undefined {
+  const p = payload as unknown as ExactEvmPayloadV2;
+  return isEIP3009Payload(p) ? p.authorization.nonce : undefined;
 }

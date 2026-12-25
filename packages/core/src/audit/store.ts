@@ -9,11 +9,44 @@ export interface StoredEntry {
 }
 
 /**
+ * Budget held for an approved payment whose outcome is not known yet. Shared through
+ * the store so that every process of an agent sees it, and so that a process dying
+ * mid-payment leaves evidence (and a counted spend) behind instead of nothing.
+ */
+export interface PaymentReservation {
+  /** Becomes the id of the audit entry that resolves it. */
+  id: string;
+  timestamp: number;
+  agentId: string;
+  request: PaymentRequest;
+  decision: PolicyDecision;
+}
+
+/** An agent's recent spending, read under the store's reservation lock. */
+export interface SpendState {
+  entries: AuditEntry[];
+  reservations: PaymentReservation[];
+}
+
+/**
  * Storage backend for the audit log. SQLite for the CLI / single-agent case,
  * Postgres for multi-agent operators — same async interface either way.
  */
 export interface AuditStore {
+  /** Append an entry and, atomically, clear the reservation with the same id if any. */
   insert(entry: AuditEntry): Promise<void>;
+  /**
+   * Atomically: read the agent's spending since `sinceMs`, ask `admit`, and if it
+   * agrees save the reservation. No other process may reserve for this agent in
+   * between. Optional: without it, caps are only enforced within one process.
+   */
+  reserve?(
+    reservation: PaymentReservation,
+    sinceMs: number,
+    admit: (state: SpendState) => boolean,
+  ): Promise<boolean>;
+  /** Unresolved reservations, oldest first. Implement together with `reserve`. */
+  reservations?(agentId?: string): Promise<PaymentReservation[]>;
   list(agentId?: string): Promise<AuditEntry[]>;
   /**
    * Entries for an agent at or after `sinceMs`, oldest first. Used to rehydrate
@@ -67,6 +100,21 @@ export function rowToEntry(row: AuditRow): AuditEntry {
   };
 }
 
+export type ReservationRow = Pick<
+  AuditRow,
+  "id" | "timestamp" | "agent_id" | "request_json" | "decision_json"
+>;
+
+export function rowToReservation(row: ReservationRow): PaymentReservation {
+  return {
+    id: row.id,
+    timestamp: Number(row.timestamp),
+    agentId: row.agent_id,
+    request: deserializeRequest(row.request_json),
+    decision: JSON.parse(row.decision_json) as PolicyDecision,
+  };
+}
+
 export function batchIndexOf(row: AuditRow): number | null {
   return row.batch_index === null ? null : Number(row.batch_index);
 }
@@ -88,6 +136,13 @@ CREATE TABLE IF NOT EXISTS audit_entries (
 CREATE INDEX IF NOT EXISTS idx_audit_agent ON audit_entries(agent_id);
 CREATE INDEX IF NOT EXISTS idx_audit_batch ON audit_entries(batch_index);
 CREATE INDEX IF NOT EXISTS idx_audit_agent_ts ON audit_entries(agent_id, timestamp);
+CREATE TABLE IF NOT EXISTS payment_reservations (
+  id            TEXT PRIMARY KEY,
+  timestamp     INTEGER NOT NULL,
+  agent_id      TEXT NOT NULL,
+  request_json  TEXT NOT NULL,
+  decision_json TEXT NOT NULL
+);
 `;
 
 export class SqliteAuditStore implements AuditStore {
@@ -112,13 +167,13 @@ export class SqliteAuditStore implements AuditStore {
   }
 
   async insert(entry: AuditEntry): Promise<void> {
-    this.db()
-      .prepare(
+    const db = this.db();
+    db.transaction(() => {
+      db.prepare(
         `INSERT INTO audit_entries
          (id, timestamp, agent_id, request_json, decision_json, settlement_json, entry_hash, batch_index)
          VALUES (?, ?, ?, ?, ?, ?, ?, NULL)`,
-      )
-      .run(
+      ).run(
         entry.id,
         entry.timestamp,
         entry.agentId,
@@ -127,6 +182,54 @@ export class SqliteAuditStore implements AuditStore {
         entry.settlement ? JSON.stringify(entry.settlement) : null,
         entry.entryHash,
       );
+      db.prepare("DELETE FROM payment_reservations WHERE id = ?").run(entry.id);
+    }).immediate();
+  }
+
+  async reserve(
+    r: PaymentReservation,
+    sinceMs: number,
+    admit: (state: SpendState) => boolean,
+  ): Promise<boolean> {
+    const db = this.db();
+    // IMMEDIATE takes the write lock before reading; a deferred transaction would let
+    // two processes read the same budget and then both write.
+    return db
+      .transaction(() => {
+        const state = {
+          entries: this.entriesSince(r.agentId, sinceMs),
+          reservations: this.reservationRows(r.agentId),
+        };
+        if (!admit(state)) return false;
+        db.prepare(
+          `INSERT INTO payment_reservations (id, timestamp, agent_id, request_json, decision_json)
+           VALUES (?, ?, ?, ?, ?)`,
+        ).run(
+          r.id,
+          r.timestamp,
+          r.agentId,
+          serializeRequest(r.request),
+          JSON.stringify(r.decision),
+        );
+        return true;
+      })
+      .immediate();
+  }
+
+  async reservations(agentId?: string): Promise<PaymentReservation[]> {
+    return this.reservationRows(agentId);
+  }
+
+  private reservationRows(agentId?: string): PaymentReservation[] {
+    const db = this.db();
+    const rows = (
+      agentId
+        ? db
+            .prepare("SELECT * FROM payment_reservations WHERE agent_id = ? ORDER BY rowid")
+            .all(agentId)
+        : db.prepare("SELECT * FROM payment_reservations ORDER BY rowid").all()
+    ) as ReservationRow[];
+    return rows.map(rowToReservation);
   }
 
   async list(agentId?: string): Promise<AuditEntry[]> {
@@ -140,6 +243,10 @@ export class SqliteAuditStore implements AuditStore {
   }
 
   async listSince(agentId: string, sinceMs: number): Promise<AuditEntry[]> {
+    return this.entriesSince(agentId, sinceMs);
+  }
+
+  private entriesSince(agentId: string, sinceMs: number): AuditEntry[] {
     const rows = this.db()
       .prepare(
         "SELECT * FROM audit_entries WHERE agent_id = ? AND timestamp >= ? ORDER BY timestamp, rowid",
