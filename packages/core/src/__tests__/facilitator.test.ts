@@ -42,6 +42,12 @@ describe("FailoverFacilitatorClient", () => {
     await expect(fc.settle(...args)).rejects.toThrow(/facilitator down/);
   });
 
+  it("does not call a refusal definitive once an earlier facilitator threw", async () => {
+    // The first may have settled before failing; the second then sees a used nonce.
+    const fc = new FailoverFacilitatorClient([down(), settledFalse()]);
+    await expect(fc.settle(...args)).rejects.toThrow(/settlement refused/);
+  });
+
   it("requires at least one facilitator", () => {
     expect(() => new FailoverFacilitatorClient([])).toThrow();
   });

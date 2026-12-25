@@ -1,11 +1,23 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { Address } from "viem";
+import type { Address, Hex } from "viem";
 import type { PaymentRequirements } from "@x402/fetch";
 import type { PaymentRequest, PolicyDecision } from "../types.js";
+import type { Reservation } from "../policy/evaluator.js";
 
 export interface GuardedFetchOptions {
   /** Underlying fetch to wrap (default: global fetch). */
   fetch?: typeof fetch;
+}
+
+export interface PendingPayment {
+  req: PaymentRequest;
+  decision: PolicyDecision;
+  /** Budget held for an approved payment; absent when the guard refused it. */
+  reservation?: Reservation;
+  /** A verified authorization was signed and may have reached the server. */
+  signed?: boolean;
+  /** EIP-3009 nonce of that authorization. */
+  nonce?: Hex;
 }
 
 export interface IntentStore {
@@ -14,11 +26,12 @@ export interface IntentStore {
   /** Resource URL being requested. */
   resourceUrl?: string;
   /**
-   * Decisions made during this request, popped by the response hook for audit.
-   * `recorded` marks an entry the before-hook already wrote to the audit log
-   * (an aborted payment), so the response hook never double-records it.
+   * Approved payments awaiting an outcome. The response hook pops them; anything
+   * left when the request ends is resolved by guardedFetch.
    */
-  pending: Array<{ req: PaymentRequest; decision: PolicyDecision; recorded?: boolean }>;
+  pending: PendingPayment[];
+  /** The decision that refused a payment (already audited), if one was refused. */
+  refused?: PolicyDecision;
 }
 
 /**
