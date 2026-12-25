@@ -118,6 +118,7 @@ program
   .option("--agent <id>", "filter by agent id")
   .option("--db <file>", "audit sqlite path", DEFAULT_DB)
   .option("--chain <caip2>", "CAIP-2 chain id", DEFAULT_CHAIN)
+  .option("--accept", "after reviewing an altered log, unblock --agent and trust it as it is")
   .option("--verify", "verify each anchored entry against AuditAnchor.sol")
   .option(
     "--operator <address>",
@@ -125,7 +126,22 @@ program
   )
   .action(async (opts) => {
     const log = new AuditLogger(opts.db);
+    if (opts.accept) {
+      if (!opts.agent) throw new Error("--accept needs --agent <id>");
+      const fault = await log.verifyIntegrity(opts.agent);
+      await log.acceptHistory(opts.agent);
+      console.log(`accepted the log for ${opts.agent} (was: ${fault ?? "intact"})`);
+      await log.close();
+      return;
+    }
     const entries = await log.list({ agentId: opts.agent });
+    const agents = opts.agent ? [opts.agent] : [...new Set(entries.map((e) => e.agentId))];
+    for (const agent of agents) {
+      const fault = await log.verifyIntegrity(agent);
+      if (!fault) continue;
+      console.log(`✗ LOG ALTERED for ${agent}: ${fault} — its payments are blocked`);
+      process.exitCode = 2;
+    }
     for (const r of await log.reservations(opts.agent)) {
       console.log(
         `${new Date(r.timestamp).toISOString()}  OPEN     ${formatUnits(r.request.amount, 6)} USDC → ` +

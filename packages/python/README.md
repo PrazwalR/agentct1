@@ -54,6 +54,10 @@ path or Postgres URL passed as `db=`, else `$AUDIT_DB_PATH`, else `./agentctl.sq
 process of one agent must use the same log and the same `agent_id`. `session` caps are
 rejected, because each call is a new engine process.
 
+If that log is altered by anything other than agentctl, payments are blocked until someone
+reviews it and runs `agentctl audit --agent <id> --accept`. Set `AGENTCTL_INTEGRITY_DIR` to
+also catch a wiped or restored database; the main README explains how.
+
 ### LangChain
 
 ```python
