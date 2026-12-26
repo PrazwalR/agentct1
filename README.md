@@ -12,47 +12,41 @@ safety + audit layer that agent-wallet providers assume you'll build yourself.
 - **Harm reduction, not a guarantee** — it narrows the attack surface; it does not
   eliminate it.
 
-## Status — MVP spine
+## Status
 
-This repo is the runnable spine from the build plan, targeting **Base Sepolia** with a
-**Coinbase CDP** (or raw **viem**) wallet.
+Pre-release (0.1.0), tested on **Base Sepolia**. The packages are not published yet: build from source.
 
-**Built & tested**
+**What it does**
 
-- Three-layer decision engine: deterministic **policy** rules + **behavioral** anomaly
-  scoring (EWMA) + LLM **intent** reconciliation → `allow | escalate | block`.
-- Policy rules: spend-cap (tx/session/hour/day, with `escalateAbove`), allowlist,
-  rate-limit, counterparty-novelty, time-window.
-- Natural-language → policy compiler (Claude Haiku, zod-validated output).
-- x402 integration via the official `@x402/fetch` + `@x402/evm`: the guard injects at
-  `onBeforePaymentCreation` (block before signing) and records at `onPaymentResponse`.
-- Wallet adapters: `viem` (local key), `cdp` (CDP server wallet), `circle` + `privy`
-  (MPC, via a viem remote-signer bridge).
-- EIP-3009 signing (USDC) + **Permit2** witness path for any ERC-20 incl. USDT, with
-  authorization inspection (recipient/amount-bound, random nonce).
-- Behavioral: EWMA baselines + a real **Isolation Forest** for multivariate anomalies.
-- **HMAC-signed escalation webhook** for human approval; **multi-facilitator failover**
-  for the settle path; **OpenTelemetry** spans over evaluate/execute.
-- Audit log in SQLite, Merkle-batched with `@openzeppelin/merkle-tree`, root committed
-  on-chain via `AuditAnchor.sol`. Sorted-pair hashing matches the contract exactly.
-- CLI: `check`, `policy create`, `audit --verify`, `watch`, `demo`.
+- Three-layer decision engine: deterministic **policy** rules, **behavioral** anomaly scoring
+  (EWMA baselines and an Isolation Forest), and LLM **intent** reconciliation →
+  `allow | escalate | block`.
+- Policy rules: spend-cap (tx/session/hour/day, with `escalateAbove`), allowlist, rate-limit,
+  counterparty-novelty, time-window. Policies are validated strictly, and a payment in a token that
+  no spend cap covers is blocked.
+- Natural language → policy compiler (Anthropic or local Ollama, validated output).
+- x402 through the official `@x402/*` packages: the guard decides before the wallet signs, checks
+  what was actually signed, and records the outcome. Works with EVM (Base) and Solana.
+- Spending limits that hold across parallel payments, processes and restarts, because budget is
+  reserved in the audit log before signing.
+- Wallet adapters: `viem` (local key), `cdp` (Coinbase server wallet), and `circle` and `privy`
+  through a remote-signer bridge. The last three need the provider's own SDK, and none of them has
+  been exercised against the live provider yet.
+- EIP-3009 (USDC) and Permit2 signing and inspection.
+- Human approval by callback, in-process queue or HMAC-signed webhook; a **circuit breaker** that
+  freezes a misbehaving agent; facilitator failover; OpenTelemetry spans.
+- Tamper-evident audit log in SQLite or **Postgres**, Merkle-batched and anchored on-chain through
+  `AuditAnchor.sol`.
+- Policy backtesting, spending analytics, an HTTP control plane, and Python bindings with a
+  LangChain middleware.
 
-The `circle` and `privy` adapters are optional peer deps — install the provider's SDK
-(`@circle-fin/developer-controlled-wallets` / `@privy-io/server-auth`) to use them.
+Anchoring runs unattended when `anchor.intervalMs` and a committer key are both set: each tick
+reconciles (releasing batches a reorg dropped), then flushes. `guard.anchorNow()` forces a cycle;
+`guard.stopAnchoring()` halts it. Payments to Solana recipients are logged and tamper-checked locally,
+but not anchored: the contract stores EVM addresses.
 
-Also built: durable enforcement state (policy windows, counterparty memory, behavioral
-baselines and the circuit breaker are rebuilt from the audit log on startup, so a rolling
-cap like "max $20/day" survives a restart), and signed-authorization verification (what
-the wallet actually signed is checked against what the policy approved, before settle).
-
-Anchoring runs unattended when `anchor.intervalMs` and a committer key are both set:
-each tick reconciles (releasing batches a reorg dropped) then flushes. `guard.anchorNow()`
-forces a cycle; `guard.stopAnchoring()` halts it.
-
-**Not yet built**: framework-specific TS packages (`@agentctl/langchain` / `openai` /
-`vercel` — the framework-agnostic `wrapPaymentTool` covers TS, and the Python bindings
-ship a proper async LangChain middleware), `execute()` on Solana (Solana works through
-`guardedFetch`), and TypeScript wiring for the Rust sidecar.
+**Not built**: framework packages for TypeScript (use the framework-agnostic `wrapPaymentTool`),
+`execute()` on Solana (use `guardedFetch`), and any connection between the engine and the Rust sidecar.
 
 **Live on Base Sepolia.** `AuditAnchor` is deployed and verified at
 [`0xbF41b6eb9349999c6687A360dc26C9227F962047`](https://sepolia.basescan.org/address/0xbf41b6eb9349999c6687a360dc26c9227f962047).
@@ -68,30 +62,25 @@ on-chain from a third party holding no private key.
 packages/core    @agentctl/core   — engine, adapters, x402, audit, breaker, approvals
 packages/server  @agentctl/server — HTTP control plane over a guard
 packages/cli     @agentctl/cli    — the agentctl command (check/simulate/report/serve/…)
-packages/python  agentctl (PyPI)  — thin Python bindings + LangChain middleware
+packages/python  agentctl         — thin Python bindings + LangChain middleware
 crates/          agentctl-engine  — optional Rust hot-path sidecar (HTTP)
 contracts        Foundry project  — AuditAnchor.sol
 ```
 
-Beyond the guide, agentctl adds a **circuit breaker** (freeze a compromised agent),
-**policy backtesting** (`agentctl simulate`), **spending analytics** (`agentctl report`),
-a **human-in-the-loop approval queue**, and an **HTTP control plane** (`agentctl serve`
-→ evaluate / approvals / breaker / report) so those are drivable from an operator UI.
-
 The Rust sidecar is a **standalone service** for operators screening high payment volume:
 `POST /score` (Isolation Forest) and `POST /inspect/{eip3009,permit2}` (EIP-712 digest +
 signer recovery), with its digests cross-checked byte-for-byte against viem's
-`hashTypedData`. Note that **the TypeScript engine does not call it yet** — it runs and is
-tested on its own, but the hot path is still served by the TS implementations. Wiring it in
-(with fallback to the TS path) is planned. Build/test with
+`hashTypedData`. **The TypeScript engine does not call it.** It listens on loopback unless
+`AGENTCTL_ENGINE_TOKEN` is set. Build/test with
 `cargo test --manifest-path crates/agentctl-engine/Cargo.toml`.
 
-EVM (Base) + **Solana** are both supported as guarded x402 chains; the audit store is
-SQLite or **Postgres**. The Python bindings bridge to the TS engine via `agentctl eval`
-(one decision engine, no duplicated logic) and share its audit log, so rolling limits hold
-across Python calls and alongside TypeScript processes of the same agent.
+The Python bindings bridge to the TypeScript engine via `agentctl eval` (one decision engine, no
+duplicated logic) and share its audit log, so limits hold across Python calls and alongside
+TypeScript processes of the same agent. See [packages/python](packages/python/README.md).
 
 ## Install & build
+
+Needs Node.js 22.13 or newer.
 
 ```bash
 pnpm install
@@ -123,7 +112,8 @@ const res = await guardedFetch("https://api.example/paid", {
 ```
 
 `guard.evaluate(req)` returns a decision without executing; `guard.execute(req)` settles
-a programmatic payment through the x402 facilitator.
+a programmatic USDC payment through the x402 facilitator. On Base mainnet it needs a `facilitatorUrl`
+of your own: the default facilitator only serves testnets.
 
 ### State & persistence
 
@@ -159,21 +149,32 @@ window by default.
 ## CLI
 
 ```bash
-# Dry-run a payment against a policy (built-in demo policy if --policy omitted)
+# Dry-run a payment (sample policy if --policy is omitted). Exit code: 0 allowed, 2 blocked,
+# 3 needs approval, 1 error
 agentctl check --amount 15 --recipient 0x9999…99 --intent "buy compute"
 
 # Compile a natural-language policy to JSON — Anthropic (needs ANTHROPIC_API_KEY),
-# or a local Ollama (zero API key: `ollama serve` + `ollama pull llama3.2`)
+# or a local Ollama (no API key: `ollama serve` + `ollama pull llama3.2`)
 agentctl policy create --agent research-agent-1 \
   --text "max \$20/day, escalate over \$2, only known APIs"
-agentctl policy create --agent research-agent-1 --provider ollama \
-  --text "max \$20/day, escalate over \$2, only known APIs"
 
-# The killer demo — allow → escalate → block, recorded to the audit log
+# allow → escalate → block on made-up payments, recorded to the audit log
 agentctl demo
-agentctl audit            # show the trail
-agentctl audit --verify   # verify each entry against the on-chain Merkle root
+
+agentctl audit                       # show the trail; exit 2 if it was altered
+agentctl audit --verify              # check entries against the chain; exit 1 if inconclusive
+agentctl watch --agent my-agent      # follow the log
+agentctl report                      # spending and risk summary
+agentctl simulate --policy new.json  # what would this policy have done to past payments?
+agentctl serve --policy policy.json  # HTTP control plane for one agent
 ```
+
+Every command reads the log from `--db`, else `AUDIT_DB_PATH`, else `./agentctl.sqlite`.
+
+`serve` answers `/evaluate`, `/breaker` and `/report`, with `/health` and `/ready` for probes. It
+never pays, so it has no approvals of its own. To approve payments over HTTP, embed
+`@agentctl/server` in the process that holds the paying guard. Without `AGENTCTL_TOKEN` it only
+listens on this machine. `Dockerfile.server` packages it.
 
 ## On-chain audit anchor (manual)
 
@@ -211,15 +212,15 @@ forge script script/Deploy.s.sol --root contracts --rpc-url base_sepolia --broad
    binding check plus the policy and behavioral layers — and the binding check cannot help
    on a first-ever payment to a host.
 8. **Pending approvals do not survive a restart.** The approval queue holds live promises;
-   a process that dies mid-escalation loses them (the request awaiting it is gone too). The
-   escalation is still recorded to the audit log as denied.
-9. **The anchor commits a subset of each entry.** The Merkle leaf covers the request,
-   verdict and checks, but not `resourceUrl` or the settlement `txHash` — so those fields
-   are logged but not yet tamper-evident.
+   a process that dies mid-escalation loses them, along with the request awaiting it. Nothing
+   was signed, and that escalation is not in the audit log.
+9. **Some state belongs to one process.** Resetting the circuit breaker thaws only the process that
+   was asked. Two agents paying the same host on different ports are seen as paying different hosts.
 10. **An unknown payment outcome counts as spent.** If a facilitator or resource server
     receives a signed payment and does not confirm it, the money may have moved, so the
-    amount uses up the budget and is logged as `unconfirmed`. An unreliable counterparty can
-    therefore exhaust a cap without being paid. Budget
+    amount uses up the budget and is logged as `unconfirmed`. That includes a facilitator that
+    answers "failed", since the signature stays valid until it expires. An unreliable counterparty
+    can therefore exhaust a cap without being paid. Budget
     is reserved in the audit store, so processes sharing a SQLite file or Postgres database
     share one cap; a custom `AuditStore` without `reserve` enforces caps per process only.
     A payment abandoned by a crash also counts, and `agentctl audit` lists it as `OPEN`.
@@ -256,8 +257,6 @@ Worth being precise about, since "tamper-evident" is doing a lot of work:
 - **Timestamps are sequencer-attested, not wall-clock proof.** On Base, `block.timestamp` is
   set by a single sequencer (bounded drift, 2s granularity). The anchor proves ordering and
   integrity, not "this happened at exactly 14:03 UTC".
-- **Pending approvals do not survive a restart** — the approval queue holds live promises.
-  The escalation is still recorded as denied.
 
 ## LLM provider
 
@@ -267,8 +266,9 @@ The policy compiler and intent check work with either:
 - **Ollama**, local, zero API key — run `ollama serve` + `ollama pull llama3.2`, then either
   set `OLLAMA_BASE_URL` or pass `{ provider: "ollama" }` / `--provider ollama` explicitly.
   Both compilePolicy/IntentReconciler and the CLI accept `{ provider, baseUrl, model }`.
-  If neither is configured, both checks degrade gracefully (skip, don't throw) — the guard's
-  policy/behavioral layers work with zero LLM configured at all.
+  If neither is configured the intent check is skipped; the policy and behavioral layers need no
+  LLM. If the model cannot be reached the payment goes on without the check, but an answer that
+  cannot be read escalates.
 
 ## Environment
 
@@ -281,9 +281,11 @@ See [.env.example](.env.example). Variables the code actually reads:
 | `CDP_API_KEY_ID`, `CDP_API_KEY_SECRET`, `CDP_WALLET_SECRET`, `CDP_ACCOUNT_NAME` | `CdpAdapter`                                                  |
 | `CIRCLE_API_KEY`, `CIRCLE_ENTITY_SECRET`                                        | `CircleAdapter`                                               |
 | `PRIVY_APP_ID`, `PRIVY_APP_SECRET`                                              | `PrivyAdapter`                                                |
-| `AUDIT_DB_PATH`                                                                 | default SQLite audit store path                               |
+| `AUDIT_DB_PATH`                                                                 | default audit log: a SQLite path or Postgres URL              |
 | `AGENTCTL_INTEGRITY_DIR`                                                        | key and last known state of the audit log (see limitation 11) |
-| `AUDIT_ANCHOR_ADDRESS`, `ANCHOR_COMMITTER_KEY`, `RPC_BASE_SEPOLIA`              | `agentctl audit --verify`                                     |
+| `AUDIT_ANCHOR_ADDRESS`, `ANCHOR_COMMITTER_KEY`, `RPC_BASE_SEPOLIA`, `RPC_BASE`  | `agentctl audit --verify`                                     |
+| `AGENTCTL_TOKEN`                                                                | `agentctl serve`                                              |
+| `AGENTCTL_CLI`, `NODE_BIN`                                                      | the Python bindings, to find the engine                       |
 | `AGENTCTL_ENGINE_HOST`, `AGENTCTL_ENGINE_PORT`, `AGENTCTL_ENGINE_TOKEN`         | the Rust sidecar binary                                       |
 
 Everything else is passed in code: the facilitator URL via `facilitatorUrl`, the wallet key
