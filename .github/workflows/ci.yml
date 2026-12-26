@@ -145,7 +145,7 @@ jobs:
 
   skill:
     name: Payment guard skill (Python ${{ matrix.python }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # newer images have no Python 3.9
     timeout-minutes: 5
     strategy:
       # The oldest version the skill promises to run on, and the newest.
