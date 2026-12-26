@@ -17,7 +17,7 @@
   "dependencies": {
     "@agentctl/core": "workspace:*",
     "@agentctl/server": "workspace:*",
-    "commander": "^12.1.0",
+    "commander": "^15.1.0",
     "viem": "^2.58.15"
   },
   "engines": {
