@@ -27,3 +27,8 @@ __pycache__/
 .DS_Store
 .idea/
 .vscode/
+
+# notes and reports stay local; only READMEs are published
+*.md
+!README.md
+docs/

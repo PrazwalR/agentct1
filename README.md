@@ -68,7 +68,7 @@ contracts        Foundry project  — AuditAnchor.sol
 skills/          x402-payment-guard — agent skill, one Python file with no dependencies
 ```
 
-The [payment guard skill](skills/x402-payment-guard/SKILL.md) is a **separate, smaller
+The [payment guard skill](skills/x402-payment-guard) is a **separate, smaller
 implementation** of the spending rules for agents that cannot install packages. It does not share a
 log or a policy file with the engine, and has no behavioral or intent checks and no on-chain anchor.
 
