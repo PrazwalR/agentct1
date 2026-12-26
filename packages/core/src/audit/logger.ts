@@ -1,7 +1,7 @@
-import { keccak256, toHex, type Address, type Hex } from "viem";
+import { type Address, type Hex, isAddress, keccak256, toHex } from "viem";
 import { randomUUID } from "node:crypto";
 import type { AuditEntry, PaymentRequest, PolicyDecision, Settlement } from "../types.js";
-import { MerkleAuditBatch, type LeafContext } from "./merkle.js";
+import { type LeafContext, MerkleAuditBatch, VERDICT_CODE, ZERO_ROOT } from "./merkle.js";
 import { AuditAnchorClient, type LeafFields } from "./anchor.js";
 import {
   type AuditStore,
@@ -10,6 +10,7 @@ import {
   SqliteAuditStore,
 } from "./store.js";
 import { PostgresAuditStore } from "./postgres-store.js";
+import { errorText } from "../errors.js";
 
 export interface AnchorConfig {
   chain: string;
@@ -116,15 +117,31 @@ export interface ReconcileResult {
   releasedEntries: number;
 }
 
-function verdictToNum(v: "allow" | "escalate" | "block"): number {
-  return { allow: 0, escalate: 1, block: 2 }[v];
+/** Where the log is kept when nothing else is said: a file path or a Postgres URL. */
+export function defaultStore(): string {
+  return process.env.AUDIT_DB_PATH || "./agentctl.sqlite";
 }
 
-function makeStore(store: string): AuditStore {
-  if (store.startsWith("postgres")) return new PostgresAuditStore(store);
-  const path = store === "sqlite" ? (process.env.AUDIT_DB_PATH ?? "./agentctl.sqlite") : store;
-  return new SqliteAuditStore(path);
+function makeStore(name: string, integrityDir?: string): AuditStore {
+  const store = name === "sqlite" ? defaultStore() : name;
+  return /^postgres(ql)?:/.test(store)
+    ? new PostgresAuditStore(store, integrityDir)
+    : new SqliteAuditStore(store, integrityDir);
 }
+
+/** A store that can block or hold but not undo it would leave an agent stuck. */
+function requirePairs(store: AuditStore): AuditStore {
+  if (!store.reserve !== !store.reservations) {
+    throw new Error("an audit store needs both reserve and reservations, or neither");
+  }
+  if (!store.verifyIntegrity !== !store.acceptHistory) {
+    throw new Error("an audit store needs both verifyIntegrity and acceptHistory, or neither");
+  }
+  return store;
+}
+
+/** A batch this old on chain will not be reorganised away, so it is checked only once. */
+const SETTLED_BATCH_SECONDS = 3_600;
 
 /**
  * Records every policy decision (allowed, blocked, or escalated) to a pluggable
@@ -134,11 +151,20 @@ export class AuditLogger {
   private readonly store: AuditStore;
   private readonly anchorClient?: AuditAnchorClient;
   private timer?: ReturnType<typeof setInterval>;
-  /** A flush can block for minutes awaiting finality; never let two overlap. */
-  private anchoring = false;
+  /** Anchoring steps run one after another: each builds on the head the last one left. */
+  private queue: Promise<unknown> = Promise.resolve();
+  private ticking = false;
+  /** `index:root` of batches known to be final on chain. */
+  private readonly finalBatches = new Set<string>();
+  private skipped = 0;
 
-  constructor(store: string | AuditStore = "sqlite", anchor?: AnchorConfig) {
-    this.store = typeof store === "string" ? makeStore(store) : store;
+  constructor(
+    store: string | AuditStore = "sqlite",
+    anchor?: AnchorConfig,
+    /** Ignored when `store` is an instance; give it to that instead. */
+    integrityDir?: string,
+  ) {
+    this.store = typeof store === "string" ? makeStore(store, integrityDir) : requirePairs(store);
     if (anchor?.committerKey) {
       this.anchorClient = new AuditAnchorClient({
         chain: anchor.chain,
@@ -186,6 +212,17 @@ export class AuditLogger {
     return this.store.reserve(reservation, sinceMs, admit);
   }
 
+  /** See {@link AuditStore.verifyIntegrity}. Undefined also when the store cannot tell. */
+  async verifyIntegrity(agentId: string, sinceMs = 0): Promise<string | undefined> {
+    return this.store.verifyIntegrity?.(agentId, sinceMs);
+  }
+
+  /** Unblock an agent after a person has reviewed its altered log. */
+  async acceptHistory(agentId: string): Promise<void> {
+    if (!this.store.acceptHistory) throw new Error("this audit store does not track integrity");
+    await this.store.acceptHistory(agentId);
+  }
+
   /** Payments approved but not resolved: in flight, or left by a process that died. */
   async reservations(agentId?: string): Promise<PaymentReservation[]> {
     return (await this.store.reservations?.(agentId)) ?? [];
@@ -199,6 +236,17 @@ export class AuditLogger {
     const held = (await this.reservations()).find((r) => r.id === id);
     if (!held) throw new Error(`no open reservation ${id} (unknown, or already reported)`);
     return this.record(held.request, held.decision, settlement, id);
+  }
+
+  /** Every agent the log knows, including one whose entries were all removed. */
+  async agents(): Promise<string[]> {
+    if (this.store.agents) return this.store.agents();
+    return [...new Set((await this.list()).map((e) => e.agentId))];
+  }
+
+  /** The batches tagged here, as `[index on chain, root]`. */
+  anchoredBatches(): Promise<Array<[number, string]>> {
+    return this.store.anchoredBatches();
   }
 
   list(opts: { agentId?: string } = {}): Promise<AuditEntry[]> {
@@ -219,27 +267,43 @@ export class AuditLogger {
    * Batch all not-yet-anchored entries into a Merkle tree and commit the root
    * on-chain. No-op (undefined) if anchoring isn't configured or nothing pending.
    */
-  async flush(): Promise<FlushResult | undefined> {
-    if (!this.anchorClient) return undefined;
-    const rows = await this.store.unbatched();
+  flush(): Promise<FlushResult | undefined> {
+    const client = this.anchorClient;
+    return client ? this.enqueue(() => this.flushWith(client)) : Promise.resolve(undefined);
+  }
+
+  private enqueue<T>(step: () => Promise<T>): Promise<T> {
+    const run = this.queue.then(step);
+    this.queue = run.catch(() => undefined);
+    return run;
+  }
+
+  private async flushWith(client: AuditAnchorClient): Promise<FlushResult | undefined> {
+    const rows = this.anchorable(await this.store.unbatched());
     if (rows.length === 0) return undefined;
 
-    const operator = this.anchorClient.operatorAddress();
-    const batch = new MerkleAuditBatch(this.anchorClient.leafContext(operator));
-    // Canonicalize so the committed root is a function of the rows' contents, not
-    // of a hash column that could already have been edited before the first flush.
-    for (const entry of rows) batch.addEntry(canonicalize(entry));
-    const root = batch.root();
+    const operator = client.operatorAddress();
+    const rootOf = (entries: AuditEntry[]): Hex => {
+      const batch = new MerkleAuditBatch(client.leafContext(operator));
+      // Canonicalize so the committed root is a function of the rows' contents, not
+      // of a hash column that could already have been edited before the first flush.
+      for (const entry of entries) batch.addEntry(canonicalize(entry));
+      return batch.root();
+    };
 
     // Name the head we are extending. The contract rejects anything else, so an
     // operator cannot publish a second, conflicting version of their history.
-    const prevRoot = await this.anchorClient.head(operator);
+    const prevRoot = await client.head(operator);
+    if (await this.adoptUntagged(client, operator, prevRoot, rows, rootOf)) {
+      return this.flushWith(client);
+    }
+    const root = rootOf(rows);
 
     // The index comes from the commit's own BatchCommitted event, and commit()
     // does not return until the block is durable — tagging rows before that would
     // let a reorg silently un-anchor them with no path back (unbatched() filters
     // on batch_index IS NULL, so they would never be retried).
-    const { txHash, batchIndex } = await this.anchorClient.commit(prevRoot, root, rows.length);
+    const { txHash, batchIndex } = await client.commit(prevRoot, root, rows.length);
 
     await this.store.markBatched(
       rows.map((r) => r.id),
@@ -250,23 +314,72 @@ export class AuditLogger {
   }
 
   /**
+   * The contract's leaf holds an EVM address, so payments to other chains (Solana)
+   * cannot be anchored. They stay in the log, covered by its integrity chain only.
+   */
+  private anchorable(rows: AuditEntry[]): AuditEntry[] {
+    const evm = rows.filter((e) => isAddress(e.request.recipient, { strict: false }));
+    const skipped = rows.length - evm.length;
+    if (skipped > this.skipped) {
+      console.warn(`agentctl: ${skipped} entries to non-EVM recipients cannot be anchored`);
+    }
+    this.skipped = skipped;
+    return evm;
+  }
+
+  /**
+   * Tag the entries of a commit that landed but was never recorded here, because the
+   * process died or gave up waiting. Committing them again would publish them twice.
+   */
+  private async adoptUntagged(
+    client: AuditAnchorClient,
+    operator: Address,
+    head: Hex,
+    rows: AuditEntry[],
+    rootOf: (entries: AuditEntry[]) => Hex,
+  ): Promise<boolean> {
+    if (head === ZERO_ROOT) return false;
+    if ((await this.store.anchoredBatches()).some(([, root]) => root === head)) return false;
+    const last = (await client.getBatchCount(operator)) - 1;
+    const batch = await client.getBatch(operator, last);
+    if (!batch.found || batch.root !== head || batch.entryCount > rows.length) return false;
+    const members = rows.slice(0, batch.entryCount);
+    if (rootOf(members) !== head) return false;
+    await this.store.markBatched(
+      members.map((e) => e.id),
+      last,
+      head,
+    );
+    return true;
+  }
+
+  /**
    * Re-check locally-anchored batches against chain and release any whose root is
    * absent or different, so the next flush() re-anchors them.
    *
-   * Covers the two ways local state can drift from the chain: a reorg that drops a
-   * commit we already recorded, and a crash between the commit landing and the rows
-   * being tagged. Safe to run on startup and on a schedule.
+   * Covers a reorg that dropped a commit we already recorded. The opposite, a commit
+   * that landed but was not recorded, is handled by flush(). Safe to run at any time.
    */
-  async reconcile(): Promise<ReconcileResult | undefined> {
-    if (!this.anchorClient) return undefined;
-    const operator = this.anchorClient.operatorAddress();
+  reconcile(): Promise<ReconcileResult | undefined> {
+    const client = this.anchorClient;
+    return client ? this.enqueue(() => this.reconcileWith(client)) : Promise.resolve(undefined);
+  }
+
+  private async reconcileWith(client: AuditAnchorClient): Promise<ReconcileResult> {
+    const operator = client.operatorAddress();
     const staleBatches: number[] = [];
     let releasedEntries = 0;
 
     for (const [batchIndex, localRoot] of await this.store.anchoredBatches()) {
-      const onChain = await this.anchorClient.getBatch(operator, batchIndex);
+      const key = `${batchIndex}:${localRoot}`;
+      if (this.finalBatches.has(key)) continue;
+      const onChain = await client.getBatch(operator, batchIndex);
       const matches = onChain.found && onChain.root.toLowerCase() === localRoot.toLowerCase();
-      if (matches) continue;
+      if (matches) {
+        const age = Date.now() / 1000 - onChain.timestamp;
+        if (age > SETTLED_BATCH_SECONDS) this.finalBatches.add(key);
+        continue;
+      }
       staleBatches.push(batchIndex);
       releasedEntries += await this.store.releaseBatch(batchIndex);
     }
@@ -305,7 +418,7 @@ export class AuditLogger {
           agentId: entry.agentId,
           timestamp: BigInt(entry.timestamp),
           recipient: entry.request.recipient,
-          verdict: verdictToNum(entry.decision.verdict),
+          verdict: VERDICT_CODE[entry.decision.verdict],
           // Derived, never the stored column.
           entryHash: entry.entryHash,
         },
@@ -316,12 +429,8 @@ export class AuditLogger {
   }
 
   /**
-   * Anchor on a timer.
-   *
-   * `flush()` was manual-only, so a deployment that set `intervalMs` got no
-   * anchoring at all — the field was declared and read by nothing. Each tick
-   * reconciles first (releasing batches a reorg dropped) and then flushes, so a
-   * dropped commit is retried rather than stranded.
+   * Anchor on a timer. Each tick reconciles first (releasing batches a reorg dropped)
+   * and then flushes, so a dropped commit is retried rather than stranded.
    *
    * Errors are logged, never thrown: a scheduler that dies on one bad RPC response
    * stops anchoring forever, which is worse than a noisy log.
@@ -340,22 +449,21 @@ export class AuditLogger {
 
   /** One reconcile-then-flush cycle. Exposed so an operator can trigger it manually. */
   async anchorTick(): Promise<FlushResult | undefined> {
-    if (this.anchoring) return undefined; // a previous tick is still awaiting finality
-    this.anchoring = true;
-    try {
-      await this.reconcile();
-      return await this.flush();
-    } catch (err) {
-      console.warn(
-        `agentctl: scheduled anchor failed, will retry next interval — ` +
-          `${err instanceof Error ? err.message : String(err)}`,
-      );
+    if (this.ticking) return undefined; // a previous tick is still awaiting finality
+    this.ticking = true;
+    const warn = (step: string) => (err: unknown) => {
+      console.warn(`agentctl: ${step} failed, will retry next interval — ${errorText(err)}`);
       return undefined;
+    };
+    try {
+      await this.reconcile().catch(warn("checking anchored batches"));
+      return await this.flush().catch(warn("anchoring"));
     } finally {
-      this.anchoring = false;
+      this.ticking = false;
     }
   }
 
+  /** A commit still waiting for finality is not waited for: the next flush adopts it. */
   async close(): Promise<void> {
     this.stopAnchorScheduler();
     await this.store.close();

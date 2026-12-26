@@ -1,6 +1,11 @@
 import type { Address } from "viem";
 import type { AuditEntry, PaymentRequest, PolicyCheck } from "../types.js";
 
+/** Comparable host of a URL. `a.example.` and `a.example` are the same server. */
+export function hostOf(url: URL): string {
+  return url.host.toLowerCase().replace(/\.(?=:|$)/, "");
+}
+
 /**
  * Binds a paid resource's host to the address it has been paid at before.
  *
@@ -16,7 +21,8 @@ import type { AuditEntry, PaymentRequest, PolicyCheck } from "../types.js";
  * it catch a *substituted payee for a familiar service*.
  *
  * It cannot help on a first-ever payment to a host; that case is what the
- * counterparty rule and the LLM check are for.
+ * counterparty rule and the LLM check are for. A port makes a different host: it can be
+ * a different service, and it can be a different owner.
  */
 export class ResourceRegistry {
   /** host → the set of addresses that host has been paid at. */
@@ -26,7 +32,7 @@ export class ResourceRegistry {
   static hostOf(resourceUrl: string | undefined): string | null {
     if (!resourceUrl) return null;
     try {
-      const host = new URL(resourceUrl).host.toLowerCase();
+      const host = hostOf(new URL(resourceUrl));
       return host.length > 0 ? host : null;
     } catch {
       return null; // not a URL we can reason about

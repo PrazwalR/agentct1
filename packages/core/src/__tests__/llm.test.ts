@@ -64,6 +64,18 @@ function fakeAnthropic(
 }
 
 describe("resolveLLMConfig", () => {
+  it("never sends an ambient Anthropic key to a server the caller named", () => {
+    process.env.ANTHROPIC_API_KEY = "sk-ambient";
+    try {
+      const r = resolveLLMConfig({ baseUrl: "http://some-host:11434" });
+      expect(r?.provider).toBe("ollama");
+      expect(r?.apiKey).toBeUndefined();
+      expect(resolveLLMConfig({})?.provider).toBe("anthropic");
+    } finally {
+      delete process.env.ANTHROPIC_API_KEY;
+    }
+  });
+
   it("auto-detects anthropic from an apiKey, ollama from a baseUrl, undefined otherwise", () => {
     expect(resolveLLMConfig({ apiKey: "sk-x" })?.provider).toBe("anthropic");
     expect(resolveLLMConfig({ baseUrl: "http://localhost:11434" })?.provider).toBe("ollama");
@@ -166,7 +178,7 @@ describe("IntentReconciler over Ollama", () => {
       JSON.stringify({ consistent: false, concern: "amount too high for weather data" }),
     );
     const r = new IntentReconciler({ provider: "ollama", baseUrl: url });
-    const check = await r.check(req);
+    const { check } = await r.check(req);
     expect(check.passed).toBe(false);
     expect(check.severity).toBe("critical");
     expect(check.message).toContain("amount too high");
@@ -175,20 +187,20 @@ describe("IntentReconciler over Ollama", () => {
   it("passes when the model reports consistency", async () => {
     const { url } = await fakeOllama(JSON.stringify({ consistent: true }));
     const r = new IntentReconciler({ provider: "ollama", baseUrl: url });
-    const check = await r.check(req);
+    const { check } = await r.check(req);
     expect(check.passed).toBe(true);
   });
 
   it("skips (info) with no LLM configured, no network call made", async () => {
     const r = new IntentReconciler();
-    const check = await r.check(req);
+    const { check } = await r.check(req);
     expect(check.severity).toBe("info");
     expect(check.message).toMatch(/no LLM configured/);
   });
 
   it("fails open with a warning if Ollama is unreachable", async () => {
     const r = new IntentReconciler({ provider: "ollama", baseUrl: "http://127.0.0.1:1" });
-    const check = await r.check(req);
+    const { check } = await r.check(req);
     expect(check.passed).toBe(true);
     expect(check.severity).toBe("warning");
   });

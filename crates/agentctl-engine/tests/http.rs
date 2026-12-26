@@ -10,7 +10,10 @@ async fn call(method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Valu
         .method(method)
         .uri(uri)
         .header("content-type", "application/json")
-        .body(body.map(|b| Body::from(b.to_string())).unwrap_or_else(Body::empty))
+        .body(
+            body.map(|b| Body::from(b.to_string()))
+                .unwrap_or_else(Body::empty),
+        )
         .unwrap();
     let response = app(None).oneshot(request).await.unwrap();
     let status = response.status();
@@ -21,7 +24,10 @@ async fn call(method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Valu
 
 #[tokio::test]
 async fn health_returns_ok() {
-    let request = Request::builder().uri("/health").body(Body::empty()).unwrap();
+    let request = Request::builder()
+        .uri("/health")
+        .body(Body::empty())
+        .unwrap();
     let response = app(None).oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
@@ -111,7 +117,10 @@ async fn inspect_permit2_recovers_the_signer() {
 
 #[tokio::test]
 async fn health_is_exempt_from_the_bearer_token() {
-    let request = Request::builder().uri("/health").body(Body::empty()).unwrap();
+    let request = Request::builder()
+        .uri("/health")
+        .body(Body::empty())
+        .unwrap();
     let response = app(Some("secret".into())).oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
 }
@@ -135,7 +144,10 @@ async fn protected_routes_reject_a_missing_or_wrong_bearer_token() {
         .header("authorization", "Bearer nope")
         .body(Body::from(body.to_string()))
         .unwrap();
-    let response = app(Some("secret".into())).oneshot(wrong_auth).await.unwrap();
+    let response = app(Some("secret".into()))
+        .oneshot(wrong_auth)
+        .await
+        .unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }
 
@@ -158,7 +170,10 @@ async fn score_respects_a_custom_anomaly_threshold() {
     let mut vectors = Vec::new();
     for i in 0..120u32 {
         let i = i as f64;
-        vectors.push(vec![80000.0 + (i * 137.0) % 40000.0, 1.0 + (i * 7.0) % 60.0]);
+        vectors.push(vec![
+            80000.0 + (i * 137.0) % 40000.0,
+            1.0 + (i * 7.0) % 60.0,
+        ]);
     }
     let body = json!({
         "vectors": vectors, "point": [95000.0, 30.0],
@@ -168,4 +183,59 @@ async fn score_respects_a_custom_anomaly_threshold() {
     assert_eq!(status, StatusCode::OK);
     // A threshold of 0.99 should not flag a middling, in-distribution point.
     assert_eq!(value["anomaly"], json!(false));
+}
+
+#[tokio::test]
+async fn score_refuses_unbounded_work() {
+    for field in ["trees", "sample_size"] {
+        let mut body = json!({"vectors": [[1.0], [2.0]], "point": [1.0]});
+        body[field] = json!(1_000_000_000u64);
+        let (status, _) = call("POST", "/score", Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{field}");
+    }
+}
+
+fn eip3009(now: Option<u64>, signature: &str) -> Value {
+    json!({
+        "domain": {"name":"USDC","version":"2","chain_id":84532,"verifying_contract":"0x036CbD53842c5426634e7929541eC2318f3dCF7e"},
+        "auth": {"from":"0x70997970C51812dc3A010C7d01b50e0d17dc79C8","to":"0x000000000000000000000000000000000000dEaD","value":"100000","valid_after":"0","valid_before":"1924992000","nonce":"0x1111111111111111111111111111111111111111111111111111111111111111"},
+        "signature": signature,
+        "now": now
+    })
+}
+const SIGNATURE: &str = "0x0785178f1d841a523b3ae1dc5f3fff493815f8e5b5fa4e3ea80341693232b93428f1bf531c214162e68347c29f045b52760b8c2b51e8e1853179b9c1f682c2cd1b";
+
+#[tokio::test]
+async fn validity_ends_exactly_where_the_token_ends_it() {
+    let cases = [
+        (None, Value::Null, Value::Null),
+        (Some(0), json!(false), json!(true)),
+        (Some(1), json!(false), json!(false)),
+        (Some(1_924_991_999), json!(false), json!(false)),
+        (Some(1_924_992_000), json!(true), json!(false)),
+    ];
+    for (now, expired, early) in cases {
+        let (status, value) = call("POST", "/inspect/eip3009", Some(eip3009(now, SIGNATURE))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            (&value["expired"], &value["not_yet_valid"]),
+            (&expired, &early),
+            "{now:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_mirrored_signature_is_not_accepted() {
+    // Same r, s replaced by n - s, recovery bit flipped: recovers to the same signer, but
+    // tokens refuse it.
+    let n = alloy_primitives::U256::from_str_radix(
+        "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141",
+        16,
+    )
+    .unwrap();
+    let s = alloy_primitives::U256::from_str_radix(&SIGNATURE[66..130], 16).unwrap();
+    let mirrored = format!("{}{:064x}1c", &SIGNATURE[..66], n - s);
+    let (status, _) = call("POST", "/inspect/eip3009", Some(eip3009(None, &mirrored))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }

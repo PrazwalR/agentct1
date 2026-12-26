@@ -1,5 +1,6 @@
-import { type Address, type Chain, parseUnits } from "viem";
+import { type Address, type Chain, formatUnits, parseUnits } from "viem";
 import { base, baseSepolia } from "viem/chains";
+import type { AuthMethod } from "./types.js";
 
 export const USDC_DECIMALS = 6;
 
@@ -64,8 +65,6 @@ export function getChain(caip2: string): ChainConfig {
 /** Default Base Sepolia testnet facilitator (mainnet uses the CDP facilitator). */
 export const DEFAULT_TESTNET_FACILITATOR = "https://x402.org/facilitator";
 
-import type { AuthMethod } from "./types.js";
-
 /**
  * Tokens that natively implement EIP-3009 (gasless, recipient-bound). Everything
  * else — notably USDT, which has stated it never will — must use Permit2.
@@ -77,6 +76,19 @@ export const EIP3009_TOKENS: ReadonlySet<string> = new Set(
     "0x60a3E35Cc302bFA44Cb288Bc5a4F316Fdb1adb42", // EURC Base mainnet
   ].map((a) => a.toLowerCase()),
 );
+
+/** Whether an amount of this token can be read as having 6 decimals (USDC, EURC). */
+export function hasSixDecimals(token: string): boolean {
+  return EIP3009_TOKENS.has(token.toLowerCase());
+}
+
+/** An amount for people to read. Raw units when the token's decimals are not known. */
+export function amountText(amount: bigint, token: string): string {
+  const isUsdc = Object.values(CHAINS).some((c) => c.usdc.toLowerCase() === token.toLowerCase());
+  if (isUsdc) return `${formatUnits(amount, 6)} USDC`;
+  const name = `${token.slice(0, 10)}…`;
+  return hasSixDecimals(token) ? `${formatUnits(amount, 6)} ${name}` : `${amount} units of ${name}`;
+}
 
 /** Pick the authorization method for a token: EIP-3009 if supported, else Permit2. */
 export function recommendedAuthMethod(token: Address): AuthMethod {

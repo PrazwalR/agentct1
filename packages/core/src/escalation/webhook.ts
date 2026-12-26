@@ -1,5 +1,6 @@
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import type { PaymentRequest, PolicyDecision } from "../types.js";
+import { errorText } from "../errors.js";
 
 /** Header carrying the HMAC-SHA256 signature of the signed payload. */
 export const SIGNATURE_HEADER = "x-agentctl-signature";
@@ -96,6 +97,7 @@ export interface EscalationResponseBody {
 export function createWebhookEscalation(
   opts: WebhookEscalationOptions,
 ): (req: PaymentRequest, decision: PolicyDecision) => Promise<boolean> {
+  if (!opts.secret) throw new Error("escalation webhook: secret must not be empty");
   const requireSignedResponse = opts.requireSignedResponse ?? true;
   return async (req, decision) => {
     const timestamp = Math.floor(Date.now() / 1000);
@@ -130,7 +132,8 @@ export function createWebhookEscalation(
       // The echoed nonce binds the approval to THIS escalation, so a replayed or
       // misrouted approval for a different payment cannot authorize this one.
       return data.approved === true && data.nonce === nonce;
-    } catch {
+    } catch (err) {
+      console.warn(`agentctl: escalation webhook failed, payment denied: ` + `${errorText(err)}`);
       return false;
     } finally {
       clearTimeout(timer);

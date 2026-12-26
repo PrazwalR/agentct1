@@ -3,8 +3,15 @@
 //! that vary in a node so near-constant features don't wash out the signal.
 
 enum Node {
-    Leaf { size: usize },
-    Internal { f: usize, v: f64, left: Box<Node>, right: Box<Node> },
+    Leaf {
+        size: usize,
+    },
+    Internal {
+        f: usize,
+        v: f64,
+        left: Box<Node>,
+        right: Box<Node>,
+    },
 }
 
 /// mulberry32 — small deterministic PRNG (matches the TS implementation).
@@ -168,7 +175,10 @@ mod tests {
         let forest = IsolationForest::fit(&cluster(), 120, 128, 42);
         let inlier = forest.anomaly_score(&[100000.0, 30.0, 12.0, 0.0]);
         let outlier = forest.anomaly_score(&[50_000_000_000.0, 30.0, 12.0, 1.0]);
-        assert!(outlier > inlier, "outlier {outlier} should exceed inlier {inlier}");
+        assert!(
+            outlier > inlier,
+            "outlier {outlier} should exceed inlier {inlier}"
+        );
         assert!(outlier > 0.6, "outlier score {outlier} should be high");
     }
 

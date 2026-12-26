@@ -6,8 +6,9 @@ policy/behavioral/intent logic duplicated in Python.
 
 ## Requirements
 
-- Node.js, and the built CLI (`pnpm -r build` at the repo root). Override the CLI
-  location with `AGENTCTL_CLI=/path/to/cli.js` and the node binary with `NODE_BIN`.
+- Python 3.9+ and Node.js 22.13+.
+- The agentctl CLI, looked for in this order: `AGENTCTL_CLI` (a command or a `cli.js`), this
+  repository's build (`pnpm -r build`), `agentctl` on `PATH`. `NODE_BIN` picks the node binary.
 
 ## Usage
 
@@ -45,7 +46,8 @@ left, and `UNKNOWN` when in doubt.
 On an `escalate` verdict, ask a person and call `guard.reserve(payment, approved=answer)`.
 
 `guard.evaluate(payment)` is a dry run: it sees past spending but holds nothing. All of these
-have async versions: `areserve`, `areport`, `aevaluate`.
+have async versions: `areserve`, `areport`, `aevaluate`. If a reservation is cancelled, or the engine
+does not answer within 90 seconds, the budget is given back and nothing may be paid.
 
 ### Where the limits are remembered
 
@@ -54,18 +56,43 @@ path or Postgres URL passed as `db=`, else `$AUDIT_DB_PATH`, else `./agentctl.sq
 process of one agent must use the same log and the same `agent_id`. `session` caps are
 rejected, because each call is a new engine process.
 
+If that log is altered by anything other than agentctl, payments are blocked until someone
+reviews it and runs `agentctl audit --agent <id> --accept`. Set `AGENTCTL_INTEGRITY_DIR` to
+also catch a wiped or restored database; the main README explains how.
+
 ### LangChain
+
+`pip install "agentctl[langchain]"` (LangChain 1.x), then:
+
+```python
+from agentctl.langchain import PaymentMiddleware
+from langchain.agents import create_agent
+
+agent = create_agent(
+    model,
+    tools=[pay_for_api, search],
+    middleware=[PaymentMiddleware(guard, ["pay_for_api"], amount_unit="usd")],
+)
+```
+
+It reads the tool's `amount` and `recipient` arguments, and `token`, `chain`, `reason` and
+`resource_url` if there are any. **`amount_unit` says what `amount` means**: `"usd"` for dollars paid
+in USDC, `"units"` for the token's smallest units. An amount that is not exact is refused.
+
+The middleware reserves, runs the tool and reports for you. A tool that returns is recorded as
+settled, and one that raises, or returns an error message, as unknown; both count as spent. A
+refused payment goes back to the model as an error message and the tool never runs. Pass
+`on_escalate=` to ask a person; without it an escalation is refused.
+
+### Other frameworks
+
+`AgentctlPaymentMiddleware` takes the same arguments and imports no framework:
 
 ```python
 from agentctl import AgentctlPaymentMiddleware
 
-mw = AgentctlPaymentMiddleware(guard, ["pay_for_api"])
-# await mw.awrap_tool_call(tool_name, tool_args, next_handler)
+mw = AgentctlPaymentMiddleware(guard, ["pay_for_api"], amount_unit="usd")
+result = await mw.awrap_tool_call(tool_name, tool_args, next_handler)
 ```
 
-The middleware reserves, runs the tool and reports for you. A tool that returns is recorded
-as settled and one that raises as unknown; both count as spent. Refused payments return a
-message instead of running the tool.
-
-Policy uses the compiler-output shape (USD amounts); the TS engine converts to token
-units. Amounts in `PaymentRequest` are in token units.
+Policies use US dollars. Amounts in `PaymentRequest` are whole token units.
