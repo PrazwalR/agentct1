@@ -292,3 +292,7 @@ Everything else is passed in code: the facilitator URL via `facilitatorUrl`, the
 via `new ViemAdapter({ privateKey })`, the audit store via `auditStore`.
 
 Base Sepolia USDC: `0x036CbD53842c5426634e7929541eC2318f3dCF7e`.
+
+## Licence
+
+[MIT](LICENSE).

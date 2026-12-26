@@ -2,6 +2,7 @@
   "name": "@agentctl/cli",
   "version": "0.1.0",
   "description": "agentctl CLI — policy compile, dry-run checks, audit verification",
+  "license": "MIT",
   "type": "module",
   "bin": {
     "agentctl": "./dist/cli.js"

@@ -2,6 +2,7 @@
   "name": "@agentctl/core",
   "version": "0.1.0",
   "description": "Policy & observability layer for autonomous AI agent payments",
+  "license": "MIT",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
