@@ -39,7 +39,7 @@ describe("compilePolicyObject — chain-aware token resolution", () => {
   });
 });
 
-describe("PolicyEvaluator — spend-cap coverage visibility", () => {
+describe("PolicyEvaluator — spend-cap coverage", () => {
   const sepoliaUsdc = getChain("eip155:84532").usdc;
   const mainnetUsdc = getChain("eip155:8453").usdc;
 
@@ -63,13 +63,12 @@ describe("PolicyEvaluator — spend-cap coverage visibility", () => {
     };
   }
 
-  it("warns when no spend-cap rule targets the payment's token (the bug this closes)", async () => {
+  it("blocks when the policy caps spending but not in the payment's token", async () => {
     const ev = new PolicyEvaluator(policy);
     const r = await ev.evaluate(req(mainnetUsdc)); // policy's cap is Sepolia-denominated
     const coverage = r.checks.find((c) => c.id === "spend-cap-coverage");
-    expect(coverage).toBeDefined();
-    expect(coverage?.passed).toBe(true); // informational only — never itself blocks/escalates
-    expect(coverage?.severity).toBe("warning");
+    expect(coverage?.passed).toBe(false);
+    expect(coverage?.severity).toBe("critical");
   });
 
   it("does not warn when the token matches", async () => {

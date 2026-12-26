@@ -253,7 +253,7 @@ describe("execute() — the paths that must not pay", () => {
 });
 
 describe("execute() — when the facilitator refuses", () => {
-  it("reports failure, records it, and does not advance state", async () => {
+  it("reports failure, records it, and still counts the spend", async () => {
     const f = await fakeFacilitator({ success: false, errorReason: "insufficient_funds" });
     const guard = await makeGuard(
       f.url,
@@ -265,15 +265,15 @@ describe("execute() — when the facilitator refuses", () => {
     expect(result.executed).toBe(false);
     expect(result.settlement?.success).toBe(false);
     expect(result.settlement?.txHash).toBeUndefined();
-    expect(result.reason).toBe("insufficient_funds");
+    expect(result.reason).toMatch(/insufficient_funds.*counts as spent/);
 
     // The attempt is still audited — a failed settlement is evidence too.
     const entries = await guard.auditLog.list();
     expect(entries).toHaveLength(1);
     expect(entries[0]?.settlement?.success).toBe(false);
 
-    // Crucially, an unsettled payment must not consume the day's budget.
+    // The facilitator still holds a valid signature, so its "no" cannot free the budget.
     const next = await guard.evaluate(req("6"));
-    expect(next.verdict).toBe("allow");
+    expect(next.verdict).toBe("block");
   });
 });

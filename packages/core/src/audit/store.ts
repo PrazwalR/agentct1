@@ -1,7 +1,9 @@
+import { closeSync, existsSync, openSync } from "node:fs";
 import Database from "better-sqlite3";
 import type { Hex } from "viem";
 import { type ChainLink, IntegrityChain } from "./chain.js";
 import type { AuditEntry, PaymentRequest, PolicyDecision, Settlement } from "../types.js";
+import { errorText } from "../errors.js";
 
 /** A stored entry plus which committed batch it belongs to (null = not anchored). */
 export interface StoredEntry {
@@ -64,6 +66,8 @@ export interface AuditStore {
    */
   listSince(agentId: string, sinceMs: number): Promise<AuditEntry[]>;
   getById(id: string): Promise<StoredEntry | undefined>;
+  /** Every agent id in the log, including one that has links but no entries left. */
+  agents?(): Promise<string[]>;
   unbatched(): Promise<AuditEntry[]>;
   /** Tag entries as anchored. The root is recorded so a reorg can be detected later. */
   markBatched(ids: string[], batchIndex: number, batchRoot: string): Promise<void>;
@@ -74,6 +78,10 @@ export interface AuditStore {
   releaseBatch(batchIndex: number): Promise<number>;
   close(): Promise<void>;
 }
+
+export const AGENTS_QUERY =
+  "SELECT agent_id FROM audit_chain UNION SELECT agent_id FROM audit_entries " +
+  "UNION SELECT agent_id FROM payment_reservations ORDER BY agent_id";
 
 // ─── shared (de)serialization ────────────────────────────────────────────────
 
@@ -89,7 +97,7 @@ export interface AuditRow {
   batch_root: string | null;
 }
 
-export function serializeRequest(r: PaymentRequest): string {
+function serializeRequest(r: PaymentRequest): string {
   return JSON.stringify({ ...r, amount: r.amount.toString() });
 }
 
@@ -98,7 +106,7 @@ function deserializeRequest(s: string): PaymentRequest {
   return { ...o, amount: BigInt(o.amount) };
 }
 
-export function rowToEntry(row: AuditRow): AuditEntry {
+function rowToEntry(row: AuditRow): AuditEntry {
   return {
     id: row.id,
     timestamp: Number(row.timestamp),
@@ -108,6 +116,51 @@ export function rowToEntry(row: AuditRow): AuditEntry {
     settlement: row.settlement_json ? (JSON.parse(row.settlement_json) as Settlement) : undefined,
     entryHash: row.entry_hash as Hex,
   };
+}
+
+/**
+ * Parse rows, leaving out any that cannot be read. agentctl never writes such a row, and
+ * an altered one fails the integrity check, so what is left out here is a row a person
+ * has reviewed and accepted (or an unchecked read, which only displays it).
+ */
+function readable<R extends { id: string }, T>(rows: R[], parse: (row: R) => T): T[] {
+  const out: T[] = [];
+  const bad: string[] = [];
+  for (const row of rows) {
+    try {
+      out.push(parse(row));
+    } catch {
+      bad.push(row.id);
+    }
+  }
+  if (bad.length > 0) {
+    console.warn(`agentctl: left out ${bad.length} unreadable audit row(s): ${bad.join(", ")}`);
+  }
+  return out;
+}
+
+export const rowsToEntries = (rows: AuditRow[]): AuditEntry[] => readable(rows, rowToEntry);
+export const rowsToReservations = (rows: ReservationRow[]): PaymentReservation[] =>
+  readable(rows, rowToReservation);
+
+/** What `admit` gets to see. With a fault the rows mean nothing, so they are not parsed. */
+export function spendState(
+  entries: AuditRow[],
+  held: ReservationRow[],
+  fault: string | undefined,
+): SpendState {
+  if (fault) return { entries: [], reservations: [], fault };
+  return { entries: rowsToEntries(entries), reservations: rowsToReservations(held) };
+}
+
+/**
+ * The payment is already committed when the newest link is noted outside the database.
+ * Failing to note it must not look like the payment failed; the older note stays valid.
+ */
+export function warnNotRemembered(agentId: string, err: unknown): void {
+  console.warn(
+    `agentctl: could not update the integrity note for ${agentId}: ` + `${errorText(err)}`,
+  );
 }
 
 /** The stored form of an entry, which is also what its integrity link commits to. */
@@ -138,7 +191,7 @@ export type ReservationRow = Pick<
   "id" | "timestamp" | "agent_id" | "request_json" | "decision_json"
 >;
 
-export function rowToReservation(row: ReservationRow): PaymentReservation {
+function rowToReservation(row: ReservationRow): PaymentReservation {
   return {
     id: row.id,
     timestamp: Number(row.timestamp),
@@ -148,8 +201,11 @@ export function rowToReservation(row: ReservationRow): PaymentReservation {
   };
 }
 
-export function batchIndexOf(row: AuditRow): number | null {
-  return row.batch_index === null ? null : Number(row.batch_index);
+export function rowToStored(row: AuditRow): StoredEntry {
+  return {
+    entry: rowToEntry(row),
+    batchIndex: row.batch_index === null ? null : Number(row.batch_index),
+  };
 }
 
 // ─── SQLite backend ──────────────────────────────────────────────────────────
@@ -188,6 +244,9 @@ CREATE TABLE IF NOT EXISTS audit_chain (
 );
 `;
 
+/** How long to wait for another process's write before giving up. */
+const SQLITE_LOCK_TIMEOUT_MS = 30_000;
+
 export class SqliteAuditStore implements AuditStore {
   private _db?: Database.Database;
 
@@ -203,38 +262,59 @@ export class SqliteAuditStore implements AuditStore {
   }
 
   private db(): Database.Database {
-    if (!this._db) {
-      this._db = new Database(this.path);
-      this._db.pragma("journal_mode = WAL");
-      this._db.exec(SQLITE_SCHEMA);
-      // Migrate a pre-existing table: CREATE TABLE IF NOT EXISTS won't add a column.
-      const cols = this._db.prepare("PRAGMA table_info(audit_entries)").all() as Array<{
-        name: string;
-      }>;
-      if (!cols.some((c) => c.name === "batch_root")) {
-        this._db.exec("ALTER TABLE audit_entries ADD COLUMN batch_root TEXT");
-      }
-    }
+    this._db ??= this.open();
     return this._db;
+  }
+
+  private open(): Database.Database {
+    // The log names who was paid, how much and why: not for other users of the machine.
+    if (this.path !== ":memory:" && !existsSync(this.path)) {
+      closeSync(openSync(this.path, "a", 0o600));
+    }
+    const db = new Database(this.path, { timeout: SQLITE_LOCK_TIMEOUT_MS });
+    try {
+      db.pragma("journal_mode = WAL");
+      db.exec(SQLITE_SCHEMA);
+      // Migrate a pre-existing table: CREATE TABLE IF NOT EXISTS won't add a column.
+      const cols = db.prepare("PRAGMA table_info(audit_entries)").all() as Array<{ name: string }>;
+      if (!cols.some((c) => c.name === "batch_root")) {
+        db.exec("ALTER TABLE audit_entries ADD COLUMN batch_root TEXT");
+      }
+      return db;
+    } catch (err) {
+      db.close();
+      throw err;
+    }
+  }
+
+  /** Run `fn` holding the write lock, so that no other process writes until it ends. */
+  private locked<T>(agentId: string, fn: () => T): T {
+    const undo = this.chain.checkpoint(agentId);
+    try {
+      // IMMEDIATE takes the lock before reading; a deferred transaction would let two
+      // processes read the same budget and then both write.
+      return this.db().transaction(fn).immediate();
+    } catch (err) {
+      undo();
+      throw err;
+    }
   }
 
   async insert(entry: AuditEntry): Promise<void> {
     const db = this.db();
-    const link = db
-      .transaction(() => {
-        this.adoptOldLog(entry.agentId);
-        const row = entryToRow(entry);
-        db.prepare(
-          `INSERT INTO audit_entries
+    const link = this.locked(entry.agentId, () => {
+      this.adoptOldLog(entry.agentId);
+      const row = entryToRow(entry);
+      db.prepare(
+        `INSERT INTO audit_entries
          (id, timestamp, agent_id, request_json, decision_json, settlement_json, entry_hash, batch_index)
          VALUES (@id, @timestamp, @agent_id, @request_json, @decision_json, @settlement_json, @entry_hash, NULL)`,
-        ).run(row);
-        db.prepare("DELETE FROM payment_reservations WHERE id = ?").run(entry.id);
-        const next = this.chain.next(entry.agentId, this.lastLink(entry.agentId), "entry", row);
-        this.append([next]);
-        return next;
-      })
-      .immediate();
+      ).run(row);
+      db.prepare("DELETE FROM payment_reservations WHERE id = ?").run(entry.id);
+      const next = this.chain.next(entry.agentId, this.lastLink(entry.agentId), "entry", row);
+      this.append([next]);
+      return next;
+    });
     this.chain.wrote(link);
     this.remember(entry.agentId);
   }
@@ -245,27 +325,18 @@ export class SqliteAuditStore implements AuditStore {
     admit: (state: SpendState) => boolean,
   ): Promise<boolean> {
     const db = this.db();
-    // IMMEDIATE takes the write lock before reading; a deferred transaction would let
-    // two processes read the same budget and then both write.
-    const link = db
-      .transaction(() => {
-        const fault = this.checkLog(r.agentId, sinceMs);
-        const state = {
-          entries: this.entryRows(r.agentId, sinceMs).map(rowToEntry),
-          reservations: this.reservationRows(r.agentId).map(rowToReservation),
-          fault,
-        };
-        if (!admit(state)) return undefined;
-        const row = reservationToRow(r);
-        db.prepare(
-          `INSERT INTO payment_reservations (id, timestamp, agent_id, request_json, decision_json)
-           VALUES (@id, @timestamp, @agent_id, @request_json, @decision_json)`,
-        ).run(row);
-        const next = this.chain.next(r.agentId, this.lastLink(r.agentId), "reserve", row);
-        this.append([next]);
-        return next;
-      })
-      .immediate();
+    const link = this.locked(r.agentId, () => {
+      const { entries, held, fault } = this.checkLog(r.agentId, sinceMs);
+      if (!admit(spendState(entries, held, fault))) return undefined;
+      const row = reservationToRow(r);
+      db.prepare(
+        `INSERT INTO payment_reservations (id, timestamp, agent_id, request_json, decision_json)
+         VALUES (@id, @timestamp, @agent_id, @request_json, @decision_json)`,
+      ).run(row);
+      const next = this.chain.next(r.agentId, this.lastLink(r.agentId), "reserve", row);
+      this.append([next]);
+      return next;
+    });
     if (!link) return false;
     this.chain.wrote(link);
     this.remember(r.agentId);
@@ -273,34 +344,26 @@ export class SqliteAuditStore implements AuditStore {
   }
 
   async verifyIntegrity(agentId: string, sinceMs: number): Promise<string | undefined> {
-    const fault = this.db()
-      .transaction(() => this.checkLog(agentId, sinceMs))
-      .immediate();
+    const { fault } = this.locked(agentId, () => this.checkLog(agentId, sinceMs));
     if (!fault) this.remember(agentId);
     return fault;
   }
 
   async acceptHistory(agentId: string): Promise<void> {
-    this.db()
-      .transaction(() => this.adopt(agentId))
-      .immediate();
+    this.locked(agentId, () => this.adopt(agentId));
     this.remember(agentId, true);
   }
 
   // ── integrity links; callers hold the write lock ──
 
-  private checkLog(agentId: string, sinceMs: number): string | undefined {
+  private checkLog(agentId: string, sinceMs: number) {
     this.adoptOldLog(agentId);
     const fresh = this.db()
       .prepare("SELECT * FROM audit_chain WHERE agent_id = ? AND seq >= ? ORDER BY seq")
       .all(agentId, this.chain.loadFrom(agentId)) as ChainLink[];
-    return this.chain.check(
-      agentId,
-      fresh,
-      this.entryRows(agentId, sinceMs),
-      this.reservationRows(agentId),
-      sinceMs,
-    );
+    const entries = this.entryRows(agentId, sinceMs);
+    const held = this.reservationRows(agentId);
+    return { entries, held, fault: this.chain.check(agentId, fresh, entries, held, sinceMs) };
   }
 
   /** A log written before links existed gets them once. One that lost them does not. */
@@ -344,8 +407,8 @@ export class SqliteAuditStore implements AuditStore {
    */
   private remember(agentId: string, accepted = false): void {
     if (!this.chain.remembers) return;
-    this.db()
-      .transaction(() => {
+    try {
+      this.locked(agentId, () => {
         const before = this.chain.remembered(agentId);
         const still =
           !before ||
@@ -354,12 +417,16 @@ export class SqliteAuditStore implements AuditStore {
             .get(agentId, before.seq, before.mac);
         const last = this.lastLink(agentId);
         if (last && (accepted || still)) this.chain.remember(agentId, last);
-      })
-      .immediate();
+      });
+    } catch (err) {
+      // An acceptance that is not noted has not happened: the block would stay.
+      if (accepted) throw err;
+      warnNotRemembered(agentId, err);
+    }
   }
 
   async reservations(agentId?: string): Promise<PaymentReservation[]> {
-    return this.reservationRows(agentId).map(rowToReservation);
+    return rowsToReservations(this.reservationRows(agentId));
   }
 
   private reservationRows(agentId?: string): ReservationRow[] {
@@ -380,11 +447,11 @@ export class SqliteAuditStore implements AuditStore {
         ? db.prepare("SELECT * FROM audit_entries WHERE agent_id = ? ORDER BY rowid").all(agentId)
         : db.prepare("SELECT * FROM audit_entries ORDER BY rowid").all()
     ) as AuditRow[];
-    return rows.map(rowToEntry);
+    return rowsToEntries(rows);
   }
 
   async listSince(agentId: string, sinceMs: number): Promise<AuditEntry[]> {
-    return this.entryRows(agentId, sinceMs).map(rowToEntry);
+    return rowsToEntries(this.entryRows(agentId, sinceMs));
   }
 
   private entryRows(agentId: string, sinceMs: number): AuditRow[] {
@@ -399,14 +466,18 @@ export class SqliteAuditStore implements AuditStore {
     const row = this.db().prepare("SELECT * FROM audit_entries WHERE id = ?").get(id) as
       AuditRow | undefined;
     if (!row) return undefined;
-    return { entry: rowToEntry(row), batchIndex: batchIndexOf(row) };
+    return rowToStored(row);
+  }
+
+  async agents(): Promise<string[]> {
+    return this.db().prepare(AGENTS_QUERY).pluck().all() as string[];
   }
 
   async unbatched(): Promise<AuditEntry[]> {
     const rows = this.db()
       .prepare("SELECT * FROM audit_entries WHERE batch_index IS NULL ORDER BY rowid")
       .all() as AuditRow[];
-    return rows.map(rowToEntry);
+    return rowsToEntries(rows);
   }
 
   async markBatched(ids: string[], batchIndex: number, batchRoot: string): Promise<void> {
@@ -443,7 +514,7 @@ export class SqliteAuditStore implements AuditStore {
     const rows = this.db()
       .prepare("SELECT * FROM audit_entries WHERE batch_index = ? ORDER BY rowid")
       .all(batchIndex) as AuditRow[];
-    return rows.map(rowToEntry);
+    return rowsToEntries(rows);
   }
 
   async close(): Promise<void> {

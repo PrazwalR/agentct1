@@ -33,24 +33,25 @@
     "test:watch": "vitest"
   },
   "dependencies": {
-    "@opentelemetry/api": "^1.9.1",
+    "@opentelemetry/api": "~1.9.0",
     "@openzeppelin/merkle-tree": "^1.0.8",
-    "@x402/core": "^2.16.0",
-    "@x402/evm": "^2.16.0",
-    "@x402/fetch": "^2.16.0",
-    "@x402/svm": "^2.17.0",
+    "@solana/kit": "^8.0.0",
+    "@x402/core": "^2.35.0",
+    "@x402/evm": "^2.35.0",
+    "@x402/fetch": "^2.35.0",
+    "@x402/svm": "^2.35.0",
     "better-sqlite3": "^12.11.1",
-    "viem": "^2.53.1",
-    "zod": "^4.4.3"
+    "viem": "^2.58.15",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@circle-fin/developer-controlled-wallets": "^10.7.1",
-    "@coinbase/cdp-sdk": "^1.51.2",
-    "@opentelemetry/sdk-trace-base": "^2.8.0",
+    "@circle-fin/developer-controlled-wallets": "^10.8.3",
+    "@coinbase/cdp-sdk": "^1.65.0",
+    "@opentelemetry/sdk-trace-base": "^2.12.0",
     "@privy-io/server-auth": "^1.32.5",
     "@types/better-sqlite3": "^7.6.13",
-    "@types/pg": "^8.20.0",
-    "pg": "^8.22.0",
+    "@types/pg": "^8.23.1",
+    "pg": "^8.23.1",
     "pg-mem": "^3.0.14"
   },
   "peerDependencies": {
@@ -72,5 +73,16 @@
     "pg": {
       "optional": true
     }
+  },
+  "engines": {
+    "node": ">=22.13"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/PrazwalR/agentct1.git",
+    "directory": "packages/core"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }

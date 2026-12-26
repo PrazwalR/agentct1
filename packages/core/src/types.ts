@@ -29,14 +29,12 @@ export interface PolicyDecision {
   checks: PolicyCheck[];
   /** Human-readable explanation */
   reason: string;
-  /** If escalate: how the human is notified */
-  escalation?: EscalationTarget;
 }
 
 export type Severity = "info" | "warning" | "critical";
 
 export interface PolicyCheck {
-  id: string; // "spend-cap-daily", "counterparty-unknown", etc.
+  id: string; // "spend-cap-day", "counterparty-new", etc.
   passed: boolean;
   severity: Severity;
   message: string;
@@ -75,7 +73,7 @@ export interface SpendCapRule {
 export interface AllowlistRule {
   type: "allowlist";
   mode: "recipients" | "resources";
-  /** Allowed addresses (lowercased) or URL substrings */
+  /** Allowed addresses, or for "resources" hosts and URL prefixes */
   entries: string[];
   /** Block (true) or just warn (false) on non-allowlisted */
   enforce: boolean;
@@ -101,13 +99,6 @@ export interface TimeWindowRule {
   action: "block" | "escalate" | "warn";
 }
 
-export interface EscalationTarget {
-  method: "webhook" | "push" | "email";
-  destination: string;
-  /** Payment proceeds only if approved within this window */
-  timeoutSeconds: number;
-}
-
 // ─── Audit ──────────────────────────────────────────────────────────────────
 export interface Settlement {
   /** Present only on a successful settlement. */
@@ -131,7 +122,7 @@ export interface AuditEntry {
   request: PaymentRequest;
   decision: PolicyDecision;
   settlement?: Settlement;
-  /** Hash of (request + decision) for Merkle inclusion */
+  /** Hash of the request, decision and settlement, for Merkle inclusion */
   entryHash: Hex;
 }
 

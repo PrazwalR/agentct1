@@ -25,9 +25,9 @@ const eq = (a: string, b: string): boolean => a.toLowerCase() === b.toLowerCase(
  * what makes "recipient-bound and amount-bound" an enforced property rather than
  * a documented one.
  *
- * Throws {@link AuthorizationMismatchError} on any discrepancy. An unrecognized
- * payload shape is NOT an error here — non-EVM schemes (Solana) carry their own
- * payload format and are verified by their own scheme.
+ * Throws {@link AuthorizationMismatchError} on any discrepancy, and for a payload on an
+ * EVM chain that it cannot read. Solana payloads are not checked: they carry a whole
+ * transaction, which their own scheme builds from the approved requirements.
  */
 export function assertAuthorizationMatches(
   payload: Record<string, unknown>,
@@ -54,7 +54,8 @@ export function assertAuthorizationMatches(
       mismatches.push(`token signed=${permitted.token} approved=${req.token}`);
     }
   } else {
-    return; // not an EVM exact payload — nothing this function can assert
+    if (!req.chain.startsWith("eip155:")) return;
+    mismatches.push("unrecognized payload, so what it authorizes is unknown");
   }
 
   if (mismatches.length > 0) throw new AuthorizationMismatchError(mismatches);

@@ -89,7 +89,10 @@ describe("assertAuthorizationMatches", () => {
     }
   });
 
-  it("ignores a payload shape it cannot interpret (non-EVM schemes verify their own)", () => {
-    expect(() => assertAuthorizationMatches({ someSvmField: "x" }, req)).not.toThrow();
+  it("refuses an unreadable payload on an EVM chain, and leaves Solana's to its scheme", () => {
+    const payload = { transaction: "x" };
+    expect(() => assertAuthorizationMatches(payload, req)).toThrow(/unrecognized payload/);
+    const svm = { ...req, chain: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp" };
+    expect(() => assertAuthorizationMatches(payload, svm)).not.toThrow();
   });
 });

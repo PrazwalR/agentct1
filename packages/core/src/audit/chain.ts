@@ -1,8 +1,11 @@
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import {
+  closeSync,
   existsSync,
+  fsyncSync,
   linkSync,
   mkdirSync,
+  openSync,
   readFileSync,
   renameSync,
   unlinkSync,
@@ -54,6 +57,9 @@ export interface Head {
   mac: string;
 }
 
+/** Stands in for a remembered head that cannot be read. No real link has number 0. */
+const DAMAGED: Head = { seq: 0, mac: "" };
+
 function rowHash(r: LinkedRow): string {
   const fields = [
     r.id,
@@ -73,6 +79,18 @@ export class IntegrityChain {
   private readonly verified = new Map<string, ChainLink[]>();
 
   constructor(private readonly dir?: string) {}
+
+  /**
+   * Take back what check() learned if the surrounding transaction is then rolled back:
+   * it may have seen links (an adopted old log) that were never committed.
+   */
+  checkpoint(agentId: string): () => void {
+    const before = this.verified.get(agentId);
+    return () => {
+      if (before) this.verified.set(agentId, before);
+      else this.verified.delete(agentId);
+    };
+  }
 
   /** First link to load for check(): the last one already verified, or the start. */
   loadFrom(agentId: string): number {
@@ -143,6 +161,7 @@ export class IntegrityChain {
     }
 
     const head = this.remembered(agentId);
+    if (head === DAMAGED) return "the note of the last state seen is unreadable";
     if (head && !(links[0]?.kind === "accept" && links[0].seq > head.seq)) {
       if (!links.some((l) => l.seq === head.seq && l.mac === head.mac)) {
         return "the log is older than the last state seen, or was rewritten";
@@ -179,7 +198,14 @@ export class IntegrityChain {
   /** The newest link remembered outside the database, if that is set up. */
   remembered(agentId: string): Head | undefined {
     const file = this.headFile(agentId);
-    return file && existsSync(file) ? (JSON.parse(readFileSync(file, "utf8")) as Head) : undefined;
+    if (!file || !existsSync(file)) return undefined;
+    try {
+      const head = JSON.parse(readFileSync(file, "utf8")) as Partial<Head> | null;
+      if (typeof head?.mac === "string" && Number.isSafeInteger(head.seq)) return head as Head;
+    } catch (err) {
+      if (!(err instanceof SyntaxError)) throw err;
+    }
+    return DAMAGED;
   }
 
   get remembers(): boolean {
@@ -190,7 +216,14 @@ export class IntegrityChain {
     const file = this.headFile(agentId);
     if (!file) return;
     const tmp = `${file}.${randomBytes(6).toString("hex")}`;
-    writeFileSync(tmp, JSON.stringify({ seq: head.seq, mac: head.mac }), { mode: 0o600 });
+    const fd = openSync(tmp, "wx", 0o600);
+    try {
+      writeFileSync(fd, JSON.stringify({ seq: head.seq, mac: head.mac }));
+      // Before the rename, or a power cut can leave an empty file under the real name.
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
     renameSync(tmp, file);
   }
 

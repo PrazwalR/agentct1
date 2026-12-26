@@ -50,7 +50,7 @@ export async function simulatePolicy(
   let newlyAllowed = 0;
 
   for (const e of sorted) {
-    const { checks, escalate } = await evaluator.evaluate(e.request);
+    const { checks, escalate } = await evaluator.evaluate(e.request, e.timestamp);
     const simulatedVerdict = ruleVerdict(checks, escalate);
     const recordedVerdict = e.decision.verdict;
     const changed = simulatedVerdict !== recordedVerdict;
@@ -65,7 +65,7 @@ export async function simulatePolicy(
 
     // Advance evaluator state with payments that actually happened.
     if (e.settlement?.success || e.settlement?.unconfirmed || recordedVerdict === "allow")
-      evaluator.observe(e.request);
+      evaluator.observe(e.request, e.timestamp);
   }
 
   return {
