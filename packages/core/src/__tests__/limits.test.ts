@@ -14,7 +14,19 @@ import {
   wrapPaymentTool,
 } from "../index.js";
 import type { PolicyRule } from "../types.js";
-import { CHAIN, EVIL, PAYEE, TX, USDC, cap, pay, policyOf, sandbox, terms } from "./fixtures.js";
+import {
+  CHAIN,
+  DAY,
+  EVIL,
+  PAYEE,
+  TX,
+  USDC,
+  cap,
+  pay,
+  policyOf,
+  sandbox,
+  terms,
+} from "./fixtures.js";
 
 /** Ways money used to get past a limit, and what must happen when an outcome is unclear. */
 
@@ -339,6 +351,54 @@ describe("several processes, one agent", () => {
     expect(a.circuitBreaker!.counts().blocks).toBe(2);
     await a.execute(pay("50"));
     expect((await b.reservePayment(pay("1"))).id).toBeUndefined();
+  });
+
+  it.each([0, 1])("takes the outcome from the log, whoever reported it (guard %d)", async (n) => {
+    const guards = [await box.guard([cap("15")]), await box.guard([cap("15")])];
+    const holder = guards[0]!;
+    const { id } = await holder.reservePayment(pay("15"));
+    expect((await holder.reservePayment(pay("5"))).id).toBeUndefined();
+    await guards[n]!.auditLog.resolveReservation(id!); // it was never sent
+    const again = await holder.reservePayment(pay("15"));
+    expect(again.id).toBeDefined();
+    await guards[n]!.auditLog.resolveReservation(again.id!, { success: true });
+    expect((await holder.reservePayment(pay("5"))).id).toBeUndefined();
+  });
+
+  it("does not go on refusing after another process gave budget back", async () => {
+    const [a, b] = [await box.guard([cap("15")]), await box.guard([cap("15")])];
+    const { id } = await a.reservePayment(pay("15"));
+    expect((await b.reservePayment(pay("10"))).id).toBeUndefined();
+    await a.auditLog.resolveReservation(id!);
+    expect((await b.reservePayment(pay("10"))).id).toBeDefined();
+  });
+
+  it("still refuses when it cannot look again", async () => {
+    const g = await box.guard([cap("15")]);
+    await box.settle(g, "15");
+    vi.spyOn(g.auditLog, "reservations").mockRejectedValue(new Error("offline"));
+    expect((await g.reservePayment(pay("5"))).decision.verdict).toBe("block");
+    expect(box.warnings.join()).toContain("last known: offline");
+  });
+
+  it("lets a payment it handed over leave the window after a day, reported or not", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() - DAY - 60_000 });
+    const g = await box.guard([cap("15")]);
+    await box.settle(g, "10");
+    await g.reservePayment(pay("5"));
+    expect((await g.reservePayment(pay("5"))).id).toBeUndefined();
+    vi.useRealTimers();
+    expect((await g.reservePayment(pay("15"))).id).toBeDefined();
+  });
+
+  it("keeps handed over payments in a session cap, and counts an anomaly once", async () => {
+    const g = await box.guard([cap("15", { window: "session" })], {
+      circuitBreaker: { windowSeconds: 3600, maxBlocks: 9, maxAnomalies: 9 },
+    });
+    await box.settle(g, "10");
+    await g.refresh();
+    expect((await g.reservePayment(pay("10"))).id).toBeUndefined();
+    expect(g.circuitBreaker!.counts().blocks).toBe(1);
   });
 
   it("sees another process's spending in a dry run after refresh()", async () => {
