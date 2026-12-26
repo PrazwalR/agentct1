@@ -112,12 +112,17 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: git clone --depth 1 --branch v1.16.2 https://github.com/foundry-rs/forge-std contracts/lib/forge-std
-      - uses: crytic/slither-action@b52cc1cbfee9ca3e8722dd5224299d16c9a6b80f # v0.4.2
+      # Not crytic/slither-action: it downloads Node through nvm on every run, which this
+      # project does not need and which fails at random.
+      - uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1
         with:
-          target: contracts
-          slither-args: --exclude-dependencies
-          fail-on: medium
+          version: v1.5.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: git clone --depth 1 --branch v1.16.2 https://github.com/foundry-rs/forge-std contracts/lib/forge-std
+      - run: pip install slither-analyzer==0.11.4
+      - run: slither contracts --exclude-dependencies --fail-medium
 
   python:
     name: Python bindings (bridges to the built CLI)
@@ -137,3 +142,19 @@ jobs:
       - run: pnpm -r build
       - run: pip install -e "packages/python[dev,langchain]"
       - run: python3 -m pytest packages/python/tests -q -n 4
+
+  skill:
+    name: Payment guard skill (Python ${{ matrix.python }})
+    runs-on: ubuntu-24.04 # newer images have no Python 3.9
+    timeout-minutes: 5
+    strategy:
+      # The oldest version the skill promises to run on, and the newest.
+      matrix:
+        python: ["3.9", "3.14"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install pytest
+      - run: python -m pytest skills/tests -q
