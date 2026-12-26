@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import os
+import uuid
 from dataclasses import dataclass
 from typing import List, Optional
 
-from ._bridge import call_bridge, call_bridge_async
+from ._bridge import EngineTimeout, PaymentDecisionError, call_bridge, call_bridge_async
+
+log = logging.getLogger(__name__)
 
 DEFAULT_DB = "./agentctl.sqlite"
 
@@ -14,10 +19,6 @@ DEFAULT_DB = "./agentctl.sqlite"
 SETTLED = "settled"  # it went through
 FAILED = "failed"  # it was definitely never sent: gives the budget back
 UNKNOWN = "unknown"  # it may have gone through: still counts as spent
-
-
-class PaymentDecisionError(RuntimeError):
-    """The guard could not reach a decision, so the payment is refused."""
 
 
 @dataclass
@@ -107,6 +108,8 @@ class AgentGuard:
         self.db = db if db != "" else os.environ.get("AUDIT_DB_PATH") or DEFAULT_DB
 
     def _request(self, req: PaymentRequest) -> dict:
+        if not isinstance(req.amount, int) or isinstance(req.amount, bool):
+            raise ValueError(f"amount must be a whole number of token units, not {req.amount!r}")
         return {
             "intent": req.intent,
             "amount": str(req.amount),
@@ -123,7 +126,8 @@ class AgentGuard:
 
     def _reserve_message(self, req: PaymentRequest, approved: Optional[bool]) -> dict:
         self._require_db()
-        message = {"op": "reserve", **self._evaluate_message(req)}
+        # The id is chosen here so the budget can be given back even if the reply is lost.
+        message = {"op": "reserve", "id": str(uuid.uuid4()), **self._evaluate_message(req)}
         if approved is not None:
             message["approved"] = approved
         return message
@@ -165,11 +169,28 @@ class AgentGuard:
         On an "escalate" verdict nothing is held yet: ask a person, then call again with
         `approved` set to their answer. Approval cannot override a hard block.
         """
-        return self._reservation(call_bridge(self._reserve_message(req, approved)))
+        message = self._reserve_message(req, approved)
+        try:
+            return self._reservation(call_bridge(message))
+        except (KeyboardInterrupt, EngineTimeout):
+            try:
+                self.report(message["id"], FAILED)
+            except PaymentDecisionError as err:
+                _log_not_returned(message["id"], err)
+            raise
 
     async def areserve(self, req: PaymentRequest, approved: Optional[bool] = None) -> Reservation:
         """Async `reserve`."""
-        return self._reservation(await call_bridge_async(self._reserve_message(req, approved)))
+        message = self._reserve_message(req, approved)
+        try:
+            return self._reservation(await call_bridge_async(message))
+        except (asyncio.CancelledError, EngineTimeout):
+            # Nobody will receive the reservation, so nothing will be paid with it.
+            try:
+                await asyncio.shield(self.areport(message["id"], FAILED))
+            except PaymentDecisionError as err:
+                _log_not_returned(message["id"], err)
+            raise
 
     def report(self, reservation_id: str, outcome: str, tx_hash: Optional[str] = None) -> None:
         """Record what happened: SETTLED, FAILED or UNKNOWN.
@@ -186,3 +207,8 @@ class AgentGuard:
 
     def _reservation(self, out: dict) -> Reservation:
         return Reservation(decision=self._decision(out), id=out.get("reservationId"))
+
+
+def _log_not_returned(reservation_id: str, err: Exception) -> None:
+    # Usual when the engine was stopped before it reserved anything.
+    log.info("agentctl: nothing to give back for %s (%s)", reservation_id, err)
