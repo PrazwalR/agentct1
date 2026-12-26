@@ -142,3 +142,19 @@ jobs:
       - run: pnpm -r build
       - run: pip install -e "packages/python[dev,langchain]"
       - run: python3 -m pytest packages/python/tests -q -n 4
+
+  skill:
+    name: Payment guard skill (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      # The oldest version the skill promises to run on, and the newest.
+      matrix:
+        python: ["3.9", "3.14"]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install pytest
+      - run: python -m pytest skills/tests -q
