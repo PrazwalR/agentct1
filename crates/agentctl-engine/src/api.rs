@@ -1,7 +1,9 @@
 //! HTTP API for the sidecar. JSON in/out; addresses + byte fields are hex
 //! strings, uint256 fields are decimal strings.
 
-use alloy_primitives::U256;
+use std::sync::LazyLock;
+
+use alloy_primitives::{keccak256, U256};
 use axum::{
     extract::{DefaultBodyLimit, Request, State},
     http::{header, StatusCode},
@@ -11,6 +13,7 @@ use axum::{
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 
 use crate::behavioral::IsolationForest;
 use crate::sig_inspect::{self, Eip3009Auth, Eip712Domain, Permit2Auth};
@@ -45,7 +48,8 @@ async fn require_bearer_token(
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    if got == format!("Bearer {expected}") {
+    // Comparing hashes: how long it takes says nothing about how much of a guess was right.
+    if keccak256(got) == keccak256(format!("Bearer {expected}")) {
         Ok(next.run(req).await)
     } else {
         Err(StatusCode::UNAUTHORIZED)
@@ -92,10 +96,38 @@ struct ScoreResponse {
     anomaly: bool,
 }
 
-async fn score(Json(req): Json<ScoreRequest>) -> Json<ScoreResponse> {
-    let forest = IsolationForest::fit(&req.vectors, req.trees, req.sample_size, req.seed);
-    let score = forest.anomaly_score(&req.point);
-    Json(ScoreResponse { score, anomaly: score > req.anomaly_threshold })
+/// One request may not ask for unbounded work.
+const MAX_TREES: usize = 1_000;
+const MAX_SAMPLE: usize = 4_096;
+
+/// Forests are built one per core; more at once would only slow each other down.
+static CORES: LazyLock<Semaphore> =
+    LazyLock::new(|| Semaphore::new(std::thread::available_parallelism().map_or(1, |n| n.get())));
+
+async fn score(Json(req): Json<ScoreRequest>) -> ApiResult<Json<ScoreResponse>> {
+    if req.trees > MAX_TREES || req.sample_size > MAX_SAMPLE {
+        return Err(bad(format!(
+            "trees may be at most {MAX_TREES} and sample_size {MAX_SAMPLE}"
+        )));
+    }
+    let failed = |_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "scoring failed".to_string(),
+        )
+    };
+    let _core = CORES.acquire().await.map_err(|_| failed(()))?;
+    // Off the async threads, so that /health keeps answering meanwhile.
+    let score = tokio::task::spawn_blocking(move || {
+        IsolationForest::fit(&req.vectors, req.trees, req.sample_size, req.seed)
+            .anomaly_score(&req.point)
+    })
+    .await
+    .map_err(|_| failed(()))?;
+    Ok(Json(ScoreResponse {
+        score,
+        anomaly: score > req.anomaly_threshold,
+    }))
 }
 
 // ─── signature inspection ────────────────────────────────────────────────────
@@ -115,7 +147,8 @@ fn parse_fixed<const N: usize>(s: &str) -> ApiResult<[u8; N]> {
     Ok(out)
 }
 fn parse_u256(s: &str) -> ApiResult<U256> {
-    s.parse::<U256>().map_err(|_| bad(format!("invalid uint256: {s}")))
+    s.parse::<U256>()
+        .map_err(|_| bad(format!("invalid uint256: {s}")))
 }
 fn hex_addr(a: &[u8; 20]) -> String {
     format!("0x{}", hex::encode(a))
@@ -145,8 +178,8 @@ struct InspectEip3009Request {
     domain: DomainDto,
     auth: Eip3009Dto,
     signature: String,
-    #[serde(default)]
-    now: u64,
+    /// Unix seconds to judge validity at. Without it the validity fields are null.
+    now: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -155,8 +188,8 @@ struct InspectEip3009Response {
     signer_matches_from: bool,
     recipient: String,
     amount: String,
-    expired: bool,
-    not_yet_valid: bool,
+    expired: Option<bool>,
+    not_yet_valid: Option<bool>,
 }
 
 async fn inspect_eip3009(
@@ -179,15 +212,16 @@ async fn inspect_eip3009(
     let sig = parse_fixed::<65>(&req.signature)?;
     let signer = sig_inspect::recover_eip3009(&domain, &auth, &sig)
         .ok_or_else(|| bad("signature recovery failed"))?;
-    let now = U256::from(req.now);
+    let now = req.now.map(U256::from);
 
     Ok(Json(InspectEip3009Response {
         signer: hex_addr(&signer),
         signer_matches_from: signer == auth.from,
         recipient: hex_addr(&auth.to),
         amount: auth.value.to_string(),
-        expired: req.now != 0 && auth.valid_before < now,
-        not_yet_valid: req.now != 0 && auth.valid_after > now,
+        // The token requires validAfter < now < validBefore.
+        expired: now.map(|now| auth.valid_before <= now),
+        not_yet_valid: now.map(|now| auth.valid_after >= now),
     }))
 }
 
@@ -207,8 +241,8 @@ struct InspectPermit2Request {
     domain: DomainDto,
     auth: Permit2Dto,
     signature: String,
-    #[serde(default)]
-    now: u64,
+    /// Unix seconds to judge validity at. Without it the validity fields are null.
+    now: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -218,7 +252,8 @@ struct InspectPermit2Response {
     amount: String,
     recipient: String,
     spender: String,
-    expired: bool,
+    expired: Option<bool>,
+    not_yet_valid: Option<bool>,
 }
 
 async fn inspect_permit2(
@@ -242,7 +277,7 @@ async fn inspect_permit2(
     let sig = parse_fixed::<65>(&req.signature)?;
     let signer = sig_inspect::recover_permit2(&domain, &auth, &sig)
         .ok_or_else(|| bad("signature recovery failed"))?;
-    let now = U256::from(req.now);
+    let now = req.now.map(U256::from);
 
     Ok(Json(InspectPermit2Response {
         signer: hex_addr(&signer),
@@ -250,6 +285,8 @@ async fn inspect_permit2(
         amount: auth.amount.to_string(),
         recipient: hex_addr(&auth.witness_to),
         spender: hex_addr(&auth.spender),
-        expired: req.now != 0 && auth.deadline < now,
+        // Permit2 and the x402 proxy accept both ends: validAfter <= now <= deadline.
+        expired: now.map(|now| auth.deadline < now),
+        not_yet_valid: now.map(|now| auth.witness_valid_after > now),
     }))
 }
